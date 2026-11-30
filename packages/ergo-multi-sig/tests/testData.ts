@@ -432,19 +432,3 @@ export const publishedCommitment: PublishedCommitment = {
   ],
   '1': [{ a: '3', position: '0-1' }],
 };
-
-export const differentPublishedCommitments: Array<PublishedCommitment> = [
-  { ...publishedCommitment, '1': [{ a: '4', position: '0-1' }] },
-  { ...publishedCommitment, '1': [{ a: '3', position: '0-2' }] },
-  { ...publishedCommitment, '0': [...publishedCommitment['0']].reverse() },
-  { ...publishedCommitment, '0': [publishedCommitment['0'][0]] },
-  { ...publishedCommitment, '2': [{ a: '5', position: '0-1' }] },
-  { '0': publishedCommitment['0'] },
-];
-
-export const malformedPublishedCommitments = [
-  undefined,
-  { ...publishedCommitment, '1': 'invalid' },
-  { ...publishedCommitment, '1': [null] },
-  { ...publishedCommitment, '0': [publishedCommitment['0'][0], null] },
-] as unknown as Array<PublishedCommitment | undefined>;

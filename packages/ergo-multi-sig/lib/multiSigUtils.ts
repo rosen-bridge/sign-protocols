@@ -1,3 +1,4 @@
+import { blake2b } from '@noble/hashes/blake2b';
 import * as wasm from 'ergo-lib-wasm-nodejs';
 import { ErgoBox, ErgoBoxes, TransactionHintsBag } from 'ergo-lib-wasm-nodejs';
 
@@ -5,6 +6,7 @@ import { CHALLENGE_LEN } from './const';
 import {
   CommitmentJson,
   PublishedCommitment,
+  PublishedPositions,
   PublishedProof,
   SingleCommitment,
 } from './types';
@@ -294,38 +296,6 @@ export class MultiSigUtils {
   };
 
   /**
-   * check if two published commitments are exactly the same
-   * @param first first published commitment
-   * @param second second published commitment
-   */
-  static isSamePublishedCommitment = (
-    first: PublishedCommitment | undefined,
-    second: PublishedCommitment | undefined,
-  ): boolean => {
-    if (!first || !second) return false;
-    const inputIndexes = Object.keys(first);
-    if (inputIndexes.length !== Object.keys(second).length) return false;
-    return inputIndexes.every((inputIndex) => {
-      const firstHints = first[inputIndex];
-      const secondHints = second[inputIndex];
-      return (
-        Array.isArray(firstHints) &&
-        Array.isArray(secondHints) &&
-        firstHints.length === secondHints.length &&
-        firstHints.every((hint, i) => {
-          const otherHint = secondHints[i];
-          return (
-            !!hint &&
-            !!otherHint &&
-            hint.a === otherHint.a &&
-            hint.position === otherHint.position
-          );
-        })
-      );
-    });
-  };
-
-  /**
    * Convert hint bag to published commitments
    * @param hintBag hint bag
    * @param pubs public key
@@ -411,5 +381,61 @@ export class MultiSigUtils {
   static getEmptyProver = (): wasm.Wallet => {
     const secretKeys = new wasm.SecretKeys();
     return wasm.Wallet.from_secrets(secretKeys);
+  };
+
+  /**
+   * hash a commitment: blake2b (32 bytes, hex) of `JSON.stringify(commitment)`
+   * @param commitment published commitment
+   */
+  static commitmentHash = (commitment: PublishedCommitment): string => {
+    return Buffer.from(
+      blake2b(JSON.stringify(commitment), { dkLen: 32 }),
+    ).toString('hex');
+  };
+
+  /**
+   * positions of a commitment, i.e. the commitment without its points
+   * @param commitment published commitment
+   */
+  static commitmentPositions = (
+    commitment: PublishedCommitment,
+  ): PublishedPositions => {
+    const result: PublishedPositions = {};
+    Object.keys(commitment).forEach((input) => {
+      result[input] = commitment[input].map((entry) => entry.position);
+    });
+    return result;
+  };
+
+  /**
+   * hint bag of random stand-in commitments at the given positions of each
+   * signer. A stand-in is the public key of a fresh random secret and is only
+   * meant for simulating the other guards, never to be sent or signed with.
+   * @param positions positions of each signer, with correct order
+   * @param pubKeys public keys of the signers with correct order
+   * @param inputLen input length of the transaction
+   */
+  static standInCommitmentsToHintBag = (
+    positions: PublishedPositions[],
+    pubKeys: string[],
+    inputLen: number,
+  ): wasm.TransactionHintsBag => {
+    const standIns = positions.map((signerPositions) => {
+      const standIn: PublishedCommitment = {};
+      Object.keys(signerPositions).forEach((input) => {
+        standIn[input] = signerPositions[input].map((position) => ({
+          a: Buffer.from(
+            wasm.SecretKey.random_dlog().get_address().content_bytes(),
+          ).toString('hex'),
+          position,
+        }));
+      });
+      return standIn;
+    });
+    return MultiSigUtils.publishedCommitmentsToHintBag(
+      standIns,
+      pubKeys,
+      inputLen,
+    );
   };
 }

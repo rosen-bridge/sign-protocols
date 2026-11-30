@@ -28,6 +28,7 @@
     "type-check": "tsc --noEmit"
   },
   "dependencies": {
+    "@noble/hashes": "^1.7.1",
     "@rosen-bridge/abstract-logger": "^4.0.0",
     "@rosen-bridge/communication": "^3.0.1",
     "@rosen-bridge/detection": "^3.0.1",

@@ -3,13 +3,13 @@ import fs from 'fs';
 import path from 'path';
 import { describe, expect, it } from 'vitest';
 
-import { MultiSigUtils } from '../lib';
+import { CommitmentJson, MultiSigUtils } from '../lib';
 import {
-  differentPublishedCommitments,
-  malformedPublishedCommitments,
   mockedErgoStateContext,
   publishedCommitment,
+  testPubs,
 } from './testData';
+import TestUtils from './testUtils/testUtils';
 
 describe('MultiSigUtils', () => {
   describe('publicKeyToProposition', () => {
@@ -252,86 +252,6 @@ describe('MultiSigUtils', () => {
         secondCommitments,
       );
       expect(res).toEqual(false);
-    });
-  });
-
-  describe('isSamePublishedCommitment', () => {
-    /**
-     * @target MultiSigUtils.isSamePublishedCommitment should return true when
-     * two published commitments are same
-     * @dependencies
-     * @scenario
-     * - use a published commitment from test data and a copy of it
-     * - run test
-     * - check returned value
-     * @expected
-     * - returned value should be true
-     */
-    it('should return true when two published commitments are same', () => {
-      const res = MultiSigUtils.isSamePublishedCommitment(
-        publishedCommitment,
-        structuredClone(publishedCommitment),
-      );
-      expect(res).toEqual(true);
-    });
-
-    /**
-     * @target MultiSigUtils.isSamePublishedCommitment should return false when
-     * two published commitments are different
-     * @dependencies
-     * @scenario
-     * - use published commitments from test data which differ from the base
-     *   one in a value, a position, the hints order, the hints count, an extra
-     *   input and a missing input
-     * - run test for each of them in both argument orders
-     * - check returned values
-     * @expected
-     * - returned values should be false
-     */
-    it('should return false when two published commitments are different', () => {
-      differentPublishedCommitments.forEach((differentCommitment) => {
-        expect(
-          MultiSigUtils.isSamePublishedCommitment(
-            publishedCommitment,
-            differentCommitment,
-          ),
-        ).toEqual(false);
-        expect(
-          MultiSigUtils.isSamePublishedCommitment(
-            differentCommitment,
-            publishedCommitment,
-          ),
-        ).toEqual(false);
-      });
-    });
-
-    /**
-     * @target MultiSigUtils.isSamePublishedCommitment should return false for
-     * missing or malformed published commitments
-     * @dependencies
-     * @scenario
-     * - use malformed published commitments from test data: undefined, a
-     *   non-array input and null hints
-     * - run test against the base commitment in both argument orders
-     * - check returned values
-     * @expected
-     * - returned values should be false without throwing
-     */
-    it('should return false for missing or malformed published commitments', () => {
-      malformedPublishedCommitments.forEach((malformedCommitment) => {
-        expect(
-          MultiSigUtils.isSamePublishedCommitment(
-            publishedCommitment,
-            malformedCommitment,
-          ),
-        ).toEqual(false);
-        expect(
-          MultiSigUtils.isSamePublishedCommitment(
-            malformedCommitment,
-            publishedCommitment,
-          ),
-        ).toEqual(false);
-      });
     });
   });
 
@@ -717,6 +637,85 @@ describe('MultiSigUtils', () => {
       const result = await multiSigUtilsInstance.verifyInput(tx, boxes, []);
 
       expect(result).toBe(true);
+    });
+  });
+
+  describe('commitmentHash', () => {
+    /**
+     * @target MultiSigUtils.commitmentHash should return a different hash when
+     * a point of the commitment is different
+     * @dependencies
+     * @scenario
+     * - Build a commitment which differs from the original only in one point
+     * - Call commitmentHash with both commitments
+     * @expected
+     * - Hashes should differ
+     */
+    it('should return a different hash when a point of the commitment is different', () => {
+      // - Build a commitment which differs from the original only in one point
+      const differentPoint = {
+        ...publishedCommitment,
+        '1': [{ a: '4', position: '0-1' }],
+      };
+      // - Call commitmentHash with both commitments
+      expect(MultiSigUtils.commitmentHash(differentPoint)).not.toEqual(
+        MultiSigUtils.commitmentHash(publishedCommitment),
+      );
+    });
+  });
+
+  describe('standInCommitmentsToHintBag', () => {
+    /**
+     * @target MultiSigUtils.standInCommitmentsToHintBag should create hints
+     * only at the given positions with unrelated points and no secret hints
+     * @dependencies
+     * - ergo-lib-wasm-nodejs
+     * @scenario
+     * - Generate real commitments of two guards
+     * - Call standInCommitmentsToHintBag with the positions of the commitments
+     * - Convert the result to json
+     * @expected
+     * - Hints of each guard should be exactly at its given positions
+     * - No hint should have a point of the real commitments
+     * - The bag should have no secret hints
+     */
+    it('should create hints only at the given positions with unrelated points and no secret hints', () => {
+      // - Generate real commitments of two guards
+      const inputLen = 2;
+      const pubs = [testPubs[0], testPubs[1]];
+      const realCommitments = pubs.map((pub) =>
+        TestUtils.generatePeerCommitment(pub, inputLen),
+      );
+      const positions = realCommitments.map(MultiSigUtils.commitmentPositions);
+      const realPoints = realCommitments.flatMap((commitment) =>
+        Object.values(commitment).flatMap((entries) =>
+          entries.map((entry) => entry.a),
+        ),
+      );
+
+      // - Call standInCommitmentsToHintBag with the positions of the commitments
+      // - Convert the result to json
+      const bag = MultiSigUtils.standInCommitmentsToHintBag(
+        positions,
+        pubs,
+        inputLen,
+      ).to_json() as CommitmentJson;
+
+      pubs.forEach((pub, k) => {
+        const hintPositions: Record<string, string[]> = {};
+        Object.keys(bag.publicHints).forEach((input) => {
+          hintPositions[input] = bag.publicHints[input]
+            .filter((hint) => hint.pubkey.h === pub)
+            .map((hint) => hint.position);
+        });
+        expect(hintPositions).toEqual(positions[k]);
+      });
+      Object.values(bag.publicHints)
+        .flat()
+        .forEach((hint) => expect(realPoints).not.toContain(hint.a));
+      Object.values(bag.secretHints).forEach((hints) =>
+        expect(hints).toEqual([]),
+      );
     });
   });
 });
