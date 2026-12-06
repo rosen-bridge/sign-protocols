@@ -1,5 +1,33 @@
 # @rosen-bridge/ergo-multi-sig
 
+## 4.0.0
+
+### Major Changes
+
+- Remove the unused `multiSigFirstSignDelay` config option
+- Message signatures now carry the signer's protocol version
+
+### Minor Changes
+
+- Improve multi-sig handler configuration and utilities
+  - Add `turnStartDelay` config to delay starting a round after a turn begins (default 5 seconds)
+  - Throw in the constructor if `turnStartDelay` is not shorter than `turnTime`
+  - Add `MultiSigUtils.isSamePublishedCommitment`
+  - Return whether a new commitment was generated from `generateCommitment`
+
+### Patch Changes
+
+- Harden multi-sig commitment lifecycle
+  - Use each commitment for at most one partial signature
+  - Validate sign requests against the current round
+  - Ignore commitment requests from guards without the current turn
+  - Skip initiating sign when the turn ends before enough commitments arrive
+  - Serialize commitment generation with other transaction state updates
+  - Retry failed commitment generation and keep handling remaining transactions
+- Update dependencies
+  - @rosen-bridge/communication@4.0.0
+  - @rosen-bridge/detection@4.0.0
+
 ## 3.0.1
 
 ### Patch Changes
