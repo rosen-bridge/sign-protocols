@@ -48,7 +48,11 @@ func (s *operationECDSASign) Init(rosenTss _interface.RosenTss, peers []models.P
 	var unsortedPeers []*tss.PartyID
 	for _, peer := range peers {
 		moniker := fmt.Sprintf("tssPeer/%s", peer.P2PID)
-		shareID, _ := new(big.Int).SetString(peer.ShareID, 10)
+		shareID, err := sign.ParseShareID(peer.ShareID)
+		if err != nil {
+			s.Logger.Errorf("invalid shareID %q for peer %s", peer.ShareID, peer.P2PID)
+			return err
+		}
 		unsortedPeers = append(unsortedPeers, tss.NewPartyID(peer.P2PID, moniker, shareID))
 	}
 

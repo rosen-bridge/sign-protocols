@@ -574,6 +574,23 @@ describe('GuardDetection', () => {
     });
 
     /**
+     * @target GuardDetection.addNonce should add nonce to guard index 0 only
+     * @dependencies
+     * @scenario
+     * - call addNonce with index 0 twice
+     * @expect
+     * - only guard index 0 nonce list has length 2; all other guards remain empty
+     */
+    it('should add nonce to guard index 0 only', () => {
+      detection.mockAddNonce(0);
+      detection.mockAddNonce(0);
+      const infos = detection.getInfo();
+      infos.forEach((info, index) => {
+        expect(info.nonce.length).toEqual(index === 0 ? 2 : 0);
+      });
+    });
+
+    /**
      * @target GuardDetection.addNonce should add nonce to all guards when no index entered
      * @dependencies
      * @scenario
