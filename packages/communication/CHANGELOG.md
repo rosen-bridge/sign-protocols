@@ -1,5 +1,20 @@
 # @rosen-bridge/communication
 
+## 4.0.0
+
+### Major Changes
+
+- Embed the signer's protocol version in message signatures so signatures relayed between operators can be verified across minor/patch versions
+  - `signPayload` now returns `<protocolVersion>:<raw signature>` instead of the raw signature
+  - `handleMessage` rejects messages whose `version` does not match the version embedded in `sign`
+  - Signatures in the previous format are no longer accepted
+
+### Minor Changes
+
+- Add utilities for versioned signatures (`<version>:<raw signature>`)
+  - Add `encodeVersionedSignature`/`decodeVersionedSignature` utilities and the `VersionedSignature` interface
+  - Add protected `verifyPayloadSignatureAndVersion` to verify a versioned signature, received directly or relayed by another operator, against the version it carries; signatures with a different major version are rejected
+
 ## 3.0.1
 
 ### Patch Changes

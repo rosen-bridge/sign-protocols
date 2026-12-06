@@ -1,5 +1,20 @@
 # @rosen-bridge/tss
 
+## 7.0.0
+
+### Major Changes
+
+- Fix approvals from operators with a different minor/patch protocol version being ignored when collecting and verifying approval signatures
+- Message signatures now carry the signer's protocol version
+
+### Patch Changes
+
+- Fix `TssSigner.cleanup()` silently dropping timed out signs without invoking their callback
+- `TssSigner.sign` no longer throws when a message is already being signed
+- Update dependencies
+  - @rosen-bridge/communication@4.0.0
+  - @rosen-bridge/detection@4.0.0
+
 ## 6.0.1
 
 ### Patch Changes
