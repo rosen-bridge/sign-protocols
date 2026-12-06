@@ -74,7 +74,7 @@ export class GuardDetection extends Communicator {
   protected addNonce = (index?: number) => {
     this.clearNonce();
     const nonce = new Nonce();
-    if (index) {
+    if (index !== undefined) {
       const info = this.guardsInfo[index];
       info.nonce.push(nonce);
     } else {

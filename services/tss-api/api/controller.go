@@ -149,6 +149,7 @@ func (tssController *tssController) Sign() echo.HandlerFunc {
 			case
 				models.ECDSANoKeygenDataFoundError,
 				models.WrongDerivationPathError,
+				models.WrongShareIDError,
 				models.EDDSANoKeygenDataFoundError,
 				models.WrongCryptoProtocolError:
 				return echo.NewHTTPError(http.StatusBadRequest, err.Error())
