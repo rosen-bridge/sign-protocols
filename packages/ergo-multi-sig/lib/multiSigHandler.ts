@@ -965,16 +965,16 @@ export class MultiSigHandler extends Communicator {
           return;
         }
         this.logger.info(`Initiating sign for tx [${payload.txId}]...`);
-        const signed = lock.committedInds.map((ind) => peerPubs[ind]);
+        const committed = lock.committedInds.map((ind) => peerPubs[ind]);
         const simulated = this.peers()
-          .filter((peer) => !signed.includes(peer.pub))
+          .filter((peer) => !committed.includes(peer.pub))
           .map((peer) => peer.pub);
 
         const inputLen = transaction.tx.unsigned_tx().inputs().len();
         const hints = wasm.TransactionHintsBag.empty();
         const cmtHints = MultiSigUtils.publishedCommitmentsToHintBag(
           payload.cmts,
-          signed,
+          committed,
           inputLen,
         );
         MultiSigUtils.add_hints(hints, cmtHints, inputLen);
