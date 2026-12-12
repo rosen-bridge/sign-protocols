@@ -18,6 +18,7 @@ const (
 	WrongOperationError         = "wrong operation"
 	WrongCryptoProtocolError    = "wrong crypto protocol"
 	WrongDerivationPathError    = "wrong derivation path"
+	WrongShareIDError           = "wrong share id"
 )
 
 const (
