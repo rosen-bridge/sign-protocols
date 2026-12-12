@@ -521,15 +521,19 @@ export class MultiSigHandler extends Communicator {
         const committedInds = willSignPubs.map((pub) =>
           this.ergoGuardPks.indexOf(pub),
         );
-        if (committedInds.includes(-1)) {
-          throw Error('A committed guard is not in the guard public keys');
-        }
         this.logger.info(
           `Tx [${payload.txId}] has enough commitment hashes. Indexes: [${committedInds}]`,
         );
         const simulated = this.ergoGuardPks.filter(
           (pub) => !willSignPubs.includes(pub),
         );
+
+        toSendPeers = (await this.peersWithIds())
+          .filter(
+            (peer) => willSignPubs.includes(peer.pub) && peer.pub !== myPub,
+          )
+          .map((peer) => peer.id)
+          .filter((id): id is string => id !== undefined);
 
         // simulate the absent guards with random stand-ins for all signers;
         // the real commitments are not revealed yet
@@ -555,6 +559,8 @@ export class MultiSigHandler extends Communicator {
         );
 
         transaction.simulatedBag = simHints;
+        // assigned last: nothing after it can throw, so a failure never leaves a
+        // half-built lock behind
         transaction.lock = {
           txId: payload.txId,
           committedInds,
@@ -571,22 +577,14 @@ export class MultiSigHandler extends Communicator {
           ),
         };
         lockPayload = transaction.lock;
-
-        toSendPeers = (await this.peersWithIds())
-          .filter(
-            (peer) => willSignPubs.includes(peer.pub) && peer.pub !== myPub,
-          )
-          .map((peer) => peer.id)
-          .filter((id): id is string => id !== undefined);
       } catch (e) {
-        // undo the failed lock attempt so another commitment hash can complete the set
-        delete transaction.commitmentHashes[pub];
-        transaction.lock = undefined;
-        lockPayload = undefined;
+        // the recorded commitment hashes are kept: a failed lock loses this
+        // round, and a new round starts from scratch in a later turn
         this.logger.warn(
           `Failed to lock the signer set for tx [${payload.txId}] after the commitment hash from [${sender}]: ${e}`,
         );
         if (e instanceof Error && e.stack) this.logger.warn(e.stack);
+        return;
       }
     } finally {
       this.logger.debug(

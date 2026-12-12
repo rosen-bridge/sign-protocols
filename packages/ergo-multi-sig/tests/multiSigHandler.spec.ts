@@ -938,8 +938,8 @@ describe('MultiSigHandler', () => {
     });
 
     /**
-     * @target MultiSigHandler.handleCommitmentHash should free the slot when
-     * locking fails
+     * @target MultiSigHandler.handleCommitmentHash should keep the recorded
+     * commitment hashes when locking fails
      * @dependencies MultiSigHandlerInstance
      * @scenario
      * - Generate a MultiSigHandler instance and mock sendMessage
@@ -952,12 +952,12 @@ describe('MultiSigHandler', () => {
      * - Call handleCommitmentHash with the commitment hash of guard 1
      * - Call handleCommitmentHash with the commitment hash of guard 2
      * @expected
-     * - After the failure the hash of guard 1 should not be recorded, no lock
+     * - After the failure the hash of guard 1 should stay recorded, no lock
      *   should be stored and sendMessage should not have been called
-     * - After the second commitment sendMessage should have been called once
-     *   with Lock for guards 0 and 2
+     * - The commitment hash of guard 2 should be ignored and no Lock should be
+     *   sent
      */
-    it('should free the slot when locking fails', async () => {
+    it('should keep the recorded commitment hashes when locking fails', async () => {
       // - Generate a MultiSigHandler instance and mock sendMessage
       const handler = await TestUtils.generateMultiSigHandlerInstance(
         testSecrets[0],
@@ -991,7 +991,7 @@ describe('MultiSigHandler', () => {
 
       const { transaction, release } = await handler.getQueuedTransaction(txId);
       release();
-      expect(transaction.commitmentHashes[testPubs[1]]).toBeUndefined();
+      expect(transaction.commitmentHashes[testPubs[1]]).toBeDefined();
       expect(transaction.lock).toBeUndefined();
       expect(mockedSendMessage).not.toHaveBeenCalled();
 
@@ -1004,11 +1004,9 @@ describe('MultiSigHandler', () => {
         ),
         2,
       );
-      const lockCalls = mockedSendMessage.mock.calls.filter(
-        (args) => args[0] === MessageType.Lock,
-      );
-      expect(lockCalls.length).toEqual(1);
-      expect((lockCalls[0][1] as LockPayload).committedInds).toEqual([0, 2]);
+      expect(transaction.commitmentHashes[testPubs[2]]).toBeUndefined();
+      expect(transaction.lock).toBeUndefined();
+      expect(mockedSendMessage).not.toHaveBeenCalled();
     });
   });
 
