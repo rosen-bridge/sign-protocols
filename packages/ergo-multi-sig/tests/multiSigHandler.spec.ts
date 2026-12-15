@@ -1,5 +1,6 @@
 import {
   ErgoBox,
+  ReducedTransaction,
   Transaction,
   TransactionHintsBag,
   Wallet,
@@ -7,9 +8,9 @@ import {
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  CommitmentPayload,
+  CommitmentJson,
   GenerateCommitmentPayload,
-  InitiateSignPayload,
+  LockPayload,
   MessageType,
   MultiSigUtils,
   PublishedCommitment,
@@ -43,6 +44,10 @@ const turnTime = defaultTurnTime * 1000;
 const turnStartDelay = defaultTurnStartDelay * 1000;
 const txId = reduced.unsigned_tx().id().to_str();
 const otherCommitment = testCmt.payload.commitment as PublishedCommitment;
+const otherCommitmentHashPayload = TestUtils.generateCommitmentHashPayload(
+  txId,
+  otherCommitment,
+);
 
 describe('MultiSigHandler', () => {
   afterEach(() => {
@@ -403,6 +408,55 @@ describe('MultiSigHandler', () => {
     });
 
     /**
+     * @target MultiSigHandler.generateCommitment should send only the hash and
+     * positions of the commitment to the coordinator
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock sendMessage
+     * - Call addTx with a test transaction, required signs, boxes, and dataBoxes
+     * - Set system time to 0
+     * - Call generateCommitment for coordinator 0
+     * @expected
+     * - sendMessage should have been called with Commitment holding exactly the
+     *   tx id, the hash of the stored commitment and its positions
+     */
+    it('should send only the hash and positions of the commitment to the coordinator', async () => {
+      // - Generate a MultiSigHandler instance and mock sendMessage
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[1],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      // - Call addTx with a test transaction, required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, requiredSings, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      // - Call generateCommitment for coordinator 0
+      await handler.generateCommitment(txId, 0);
+
+      const { transaction, release } = await handler.getQueuedTransaction(txId);
+      release();
+      const commitment = transaction.commitments[testPubs[1]];
+      expect(mockedSendMessage).toHaveBeenCalledWith(
+        MessageType.CommitmentHash,
+        {
+          txId,
+          commitmentHash: MultiSigUtils.commitmentHash(commitment),
+          positions: MultiSigUtils.commitmentPositions(commitment),
+        },
+        expect.anything(),
+        expect.anything(),
+      );
+    });
+
+    /**
      * @target MultiSigHandler.generateCommitment should clear the previous
      * commitment when generating a new one fails
      * @dependencies MultiSigHandlerInstance
@@ -572,20 +626,21 @@ describe('MultiSigHandler', () => {
     });
   });
 
-  /**
-   * @target MultiSigHandler.handleCommitment should do nothing if not his turn
-   * @dependencies MultiSigHandlerInstance
-   * @scenario
-   * - Generate a MultiSigHandler instance
-   * - Call addTx with a test transaction, required signs, boxes, and dataBoxes
-   * - Set system time to turnTime
-   * - Call handleCommitment with a test sender, payload, and signature
-   * @expected
-   * - sendMessage should not have been called
-   * - The returned transaction should have commitments length equal to 0
-   */
-  describe('handleCommitment', () => {
+  describe('handleCommitmentHash', () => {
+    /**
+     * @target MultiSigHandler.handleCommitmentHash should do nothing if not his turn
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance
+     * - Call addTx with a test transaction, required signs, boxes, and dataBoxes
+     * - Set system time to turnTime
+     * - Call handleCommitmentHash with the commitment hash of guard 1
+     * @expected
+     * - sendMessage should not have been called
+     * - The returned transaction should have commitment hashes length equal to 0
+     */
     it('should do nothing if not his turn', async () => {
+      // - Generate a MultiSigHandler instance
       const handler = await TestUtils.generateMultiSigHandlerInstance(
         testSecrets[0],
         vi.fn(),
@@ -596,15 +651,14 @@ describe('MultiSigHandler', () => {
       vi.spyOn(handler as any, 'sendMessage').mockImplementation(
         mockedSendMessage,
       );
+      // - Call addTx with a test transaction, required signs, boxes, and
+      //   dataBoxes
       await TestUtils.addTx(handler, reduced, requiredSings, boxes, dataBoxes);
 
-      vi.setSystemTime(0);
-      await handler.handleCommitment(
-        '0',
-        testCmt.payload as CommitmentPayload,
-        testCmt.sign,
-        0, // Pass the index here
-      );
+      // - Set system time to turnTime
+      vi.setSystemTime(turnTime);
+      // - Call handleCommitmentHash with the commitment hash of guard 1
+      await handler.handleCommitmentHash('0', otherCommitmentHashPayload, 0);
       expect(mockedSendMessage).not.toHaveBeenCalled();
       const { transaction } = await handler.getQueuedTransaction(
         reduced.unsigned_tx().id().to_str(),
@@ -613,18 +667,21 @@ describe('MultiSigHandler', () => {
     });
 
     /**
-     * @target MultiSigHandler.handleCommitment should add commitment to the tx
+     * @target MultiSigHandler.handleCommitmentHash should add the commitment hash to the tx
      * @dependencies MultiSigHandlerInstance
      * @scenario
      * - Generate a MultiSigHandler instance
      * - Call addTx with a test transaction, required signs, boxes, and dataBoxes
      * - Set system time to 0
-     * - Call handleCommitment with a test sender, payload, and signature
+     * - Call generateCommitment as coordinator
+     * - Call handleCommitmentHash with the commitment hash of guard 1
      * @expected
      * - sendMessage should not have been called
-     * - The returned transaction should have commitments length equal to 1
+     * - The returned transaction should have commitment hashes length equal
+     *   to 2
      */
-    it('should add commitment to the tx', async () => {
+    it('should add the commitment hash to the tx', async () => {
+      // - Generate a MultiSigHandler instance
       const handler = await TestUtils.generateMultiSigHandlerInstance(
         testSecrets[0],
         vi.fn(),
@@ -635,102 +692,109 @@ describe('MultiSigHandler', () => {
       vi.spyOn(handler as any, 'sendMessage').mockImplementation(
         mockedSendMessage,
       );
+      // - Call addTx with a test transaction, required signs, boxes, and
+      //   dataBoxes
       await TestUtils.addTx(handler, reduced, requiredSings, boxes, dataBoxes);
 
+      // - Set system time to 0
       vi.setSystemTime(0);
+      // - Call generateCommitment as coordinator
       await handler.generateCommitment(reduced.unsigned_tx().id().to_str());
-      await handler.handleCommitment(
-        '0',
-        testCmt.payload as CommitmentPayload,
-        testCmt.sign,
-        0, // Pass the index here
-      );
+      // - Call handleCommitmentHash with the commitment hash of guard 1
+      await handler.handleCommitmentHash('1', otherCommitmentHashPayload, 1);
       expect(mockedSendMessage).not.toHaveBeenCalled();
       const { transaction } = await handler.getQueuedTransaction(
         reduced.unsigned_tx().id().to_str(),
       );
-      expect(Object.values(transaction.commitments).length).toEqual(1);
+      expect(Object.keys(transaction.commitmentHashes).length).toEqual(2);
     });
 
     /**
-     * @target MultiSigHandler.handleCommitment should send commitments to the proper peer
+     * @target MultiSigHandler.handleCommitmentHash should send lock to the proper
+     * peers
      * @dependencies MultiSigHandlerInstance
      * @scenario
-     * - Generate a MultiSigHandler instance
+     * - Generate 7 MultiSigHandler instances connected by a simulated sender
+     * - Mock handleLock of the peers
      * - Call addTx with a test transaction, required signs, boxes, and dataBoxes
+     *   for all handlers
      * - Set system time to 0
-     * - Call handleCommitment with a test sender, payload, and signature
+     * - Call generateCommitment for coordinator 0 on the first 6 handlers
      * @expected
-     * - The returned transaction should have commitments length equal to 3
+     * - handleLock should have been called with the lock of the 6 committed
+     *   guards on the 5 committed peers
+     * - handleLock should not have been called on the guard that did not commit
      */
-    it('should send commitments to the proper peer', async () => {
+    it('should send lock to the proper peers', async () => {
+      // - Generate 7 MultiSigHandler instances connected by a simulated sender
       const simulatedSender = new SenderSimulated();
-      const allHandlers = await Promise.all(
-        testSecrets.map((secret) =>
-          TestUtils.generateMultiSigHandlerInstance(
-            secret,
-            simulatedSender.simulatedSender,
-            testPubs,
+      const handlers = await Promise.all(
+        testSecrets
+          .slice(0, 7)
+          .map((secret) =>
+            TestUtils.generateMultiSigHandlerInstance(
+              secret,
+              simulatedSender.simulatedSender,
+              testPubs,
+            ),
           ),
-        ),
       );
-      const handlers = allHandlers.slice(0, 3);
       await simulatedSender.changeHandlers(handlers);
-      // prevent the coordinator from initiating sign once all commitments are
-      // received, which would change the commitments while they are checked
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      vi.spyOn(handlers[0] as any, 'sendMessage').mockResolvedValue(undefined);
+      // - Mock handleLock of the peers
+      const handleLockSpies = handlers.map((handler) =>
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        vi.spyOn(handler as any, 'handleLock').mockResolvedValue(undefined),
+      );
+      // - Call addTx with a test transaction, required signs, boxes, and
+      //   dataBoxes for all handlers
+      // - Set system time to 0
       vi.setSystemTime(0);
       await Promise.all(
-        handlers.map((handler) => {
-          return TestUtils.addTx(
-            handler,
-            reduced,
-            requiredSings,
-            boxes,
-            dataBoxes,
-          );
-        }),
-      );
-      // Handler 0 is coordinator, others respond
-      await handlers[0].generateCommitment(reduced.unsigned_tx().id().to_str());
-      await handlers[1].generateCommitment(
-        reduced.unsigned_tx().id().to_str(),
-        0,
-      );
-      await handlers[2].generateCommitment(
-        reduced.unsigned_tx().id().to_str(),
-        0,
+        handlers.map((handler) =>
+          TestUtils.addTx(handler, reduced, requiredSings, boxes, dataBoxes),
+        ),
       );
 
-      // commitments are delivered asynchronously, wait for all of them
-      const turnHandler = handlers[0];
-      await vi.waitFor(async () => {
-        const { transaction, release } = await turnHandler.getQueuedTransaction(
-          reduced.unsigned_tx().id().to_str(),
-        );
-        release();
-        expect(Object.values(transaction.commitments).length).toEqual(3);
+      // - Call generateCommitment for coordinator 0 on the first 6 handlers
+      await handlers[0].generateCommitment(txId);
+      for (const handler of handlers.slice(1, 6)) {
+        await handler.generateCommitment(txId, 0);
+      }
+
+      await vi.waitFor(() => {
+        handleLockSpies.slice(1, 6).forEach((spy) => {
+          expect(spy).toHaveBeenCalledTimes(1);
+          expect((spy.mock.calls[0][1] as LockPayload).committedInds).toEqual([
+            0, 1, 2, 3, 4, 5,
+          ]);
+        });
       });
+      expect(handleLockSpies[0]).not.toHaveBeenCalled();
+      expect(handleLockSpies[6]).not.toHaveBeenCalled();
     });
 
     /**
-     * @target MultiSigHandler.handleCommitment should not reuse the commitment
-     * when signing fails after using it
+     * @target MultiSigHandler.handleCommitmentHash should lock the signer set with
+     * simulated data of the absent guards and without any real commitment
      * @dependencies MultiSigHandlerInstance
      * @scenario
-     * - Generate a MultiSigHandler instance and mock its native signers
-     * - Mock hint extraction to fail after the native call
-     * - Call addTx with a test transaction, 2 required signs, boxes, and dataBoxes
+     * - Generate a MultiSigHandler instance and mock sendMessage
+     * - Spy the empty prover to capture the hint bag it signs with
+     * - Call addTx with a test transaction, 6 required signs, boxes, and
+     *   dataBoxes
      * - Set system time to 0
      * - Call generateCommitment as coordinator
-     * - Call handleCommitment with the commitment of guard 1
+     * - Call handleCommitmentHash with the commitment hashes of guards 1 to 5
      * @expected
-     * - The native signer should have been called once
-     * - The tx should have no commitment secret
-     * - sendMessage should not have been called with InitiateSign
+     * - sendMessage should have been called once with Lock for the 5 committed
+     *   peers
+     * - The lock should contain the committed guards and exactly the simulated
+     *   data of the 4 absent guards
+     * - The captured hint bag should have no real commitment point, no secret
+     *   hint and no commitment of an absent guard
      */
-    it('should not reuse the commitment when signing fails after using it', async () => {
+    it('should lock the signer set with simulated data of the absent guards and without any real commitment', async () => {
+      // - Generate a MultiSigHandler instance and mock sendMessage
       const handler = await TestUtils.generateMultiSigHandlerInstance(
         testSecrets[0],
         vi.fn(),
@@ -741,44 +805,81 @@ describe('MultiSigHandler', () => {
       vi.spyOn(handler as any, 'sendMessage').mockImplementation(
         mockedSendMessage,
       );
-      const nativeSign = vi
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        .spyOn((handler as any).getProver(), 'sign_reduced_transaction_multi')
-        .mockReturnValue({} as Transaction);
+      // - Spy the empty prover to capture the hint bag it signs with
+      const emptyProver = MultiSigUtils.getEmptyProver();
+      const capturedBags: CommitmentJson[] = [];
       vi.spyOn(MultiSigUtils, 'getEmptyProver').mockReturnValue({
-        sign_reduced_transaction_multi: () => ({}) as Transaction,
+        sign_reduced_transaction_multi: (
+          tx: ReducedTransaction,
+          bag: TransactionHintsBag,
+        ) => {
+          capturedBags.push(bag.to_json() as CommitmentJson);
+          return emptyProver.sign_reduced_transaction_multi(tx, bag);
+        },
       } as unknown as Wallet);
-      vi.spyOn(
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (handler as any).multiSigUtilsInstance,
-        'extract_hints',
-      )
-        .mockResolvedValueOnce(TransactionHintsBag.empty())
-        .mockRejectedValueOnce(new Error('extraction failed'));
-      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
+      // - Call addTx with a test transaction, 6 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, requiredSings, boxes, dataBoxes);
 
+      // - Set system time to 0
       vi.setSystemTime(0);
+      // - Call generateCommitment as coordinator
       await handler.generateCommitment(txId);
-      await handler.handleCommitment(
-        '1',
-        { txId, commitment: otherCommitment },
-        testCmt.sign,
-        1,
-      );
       const { transaction, release } = await handler.getQueuedTransaction(txId);
       release();
-      expect(nativeSign).toHaveBeenCalledTimes(1);
-      expect(transaction.secret).toBeUndefined();
+      const commitments = [1, 2, 3, 4, 5].map((ind) => ({
+        ind,
+        commitment: TestUtils.generatePeerCommitment(testPubs[ind]),
+      }));
+      for (const { ind, commitment } of commitments) {
+        // - Call handleCommitmentHash with the commitment hashes of guards 1 to 5
+        await handler.handleCommitmentHash(
+          `${ind}`,
+          TestUtils.generateCommitmentHashPayload(txId, commitment),
+          ind,
+        );
+      }
+
+      const lockCalls = mockedSendMessage.mock.calls.filter(
+        (args) => args[0] === MessageType.Lock,
+      );
+      expect(lockCalls.length).toEqual(1);
+      const [, lock, peerIds] = lockCalls[0] as [string, LockPayload, string[]];
+      const peers = await handler.peersWithIds();
+      expect(peerIds).toEqual(peers.slice(1, 6).map((peer) => peer.id));
+      expect(lock.committedInds).toEqual([0, 1, 2, 3, 4, 5]);
       expect(
-        mockedSendMessage.mock.calls.filter(
-          (args) => args[0] === MessageType.InitiateSign,
-        ).length,
-      ).toEqual(0);
+        lock.simulated.map((cmt) =>
+          Object.values(cmt).map((entries) =>
+            entries.map((entry) => entry.position),
+          ),
+        ),
+      ).toEqual(
+        [6, 7, 8, 9].map((ind) => [[TestUtils.positionOf(testPubs[ind])]]),
+      );
+      expect(capturedBags.length).toEqual(1);
+      const realPoints = [
+        transaction.commitments[testPubs[0]],
+        ...commitments.map(({ commitment }) => commitment),
+      ].flatMap((commitment) =>
+        Object.values(commitment).flatMap((entries) =>
+          entries.map((entry) => entry.a),
+        ),
+      );
+      const bagHints = Object.values(capturedBags[0].publicHints).flat();
+      bagHints.forEach((hint) => {
+        expect(realPoints).not.toContain(hint.a);
+        expect(hint.secret).toBeUndefined();
+        expect(testPubs.slice(0, 6)).toContain(hint.pubkey.h);
+      });
+      Object.values(capturedBags[0].secretHints).forEach((hints) =>
+        expect(hints).toEqual([]),
+      );
     });
 
     /**
-     * @target MultiSigHandler.handleCommitment should not initiate sign when
-     * the turn of this guard is over
+     * @target MultiSigHandler.handleCommitmentHash should not lock when the turn of
+     * this guard is over
      * @dependencies MultiSigHandlerInstance
      * @scenario
      * - Generate a MultiSigHandler instance and mock its native signers
@@ -786,13 +887,14 @@ describe('MultiSigHandler', () => {
      * - Set system time to 0
      * - Call generateCommitment as coordinator
      * - Set system time to turnTime
-     * - Call handleCommitment with the commitment of guard 1
+     * - Call handleCommitmentHash with the commitment hash of guard 1
      * @expected
      * - The native signer should not have been called
      * - The tx should still have its commitment secret
      * - sendMessage should not have been called
      */
-    it('should not initiate sign when the turn of this guard is over', async () => {
+    it('should not lock when the turn of this guard is over', async () => {
+      // - Generate a MultiSigHandler instance and mock its native signers
       const handler = await TestUtils.generateMultiSigHandlerInstance(
         testSecrets[0],
         vi.fn(),
@@ -815,17 +917,18 @@ describe('MultiSigHandler', () => {
         (handler as any).multiSigUtilsInstance,
         'extract_hints',
       ).mockResolvedValue(TransactionHintsBag.empty());
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
       await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
 
+      // - Set system time to 0
       vi.setSystemTime(0);
+      // - Call generateCommitment as coordinator
       await handler.generateCommitment(txId);
+      // - Set system time to turnTime
       vi.setSystemTime(turnTime);
-      await handler.handleCommitment(
-        '1',
-        { txId, commitment: otherCommitment },
-        testCmt.sign,
-        1,
-      );
+      // - Call handleCommitmentHash with the commitment hash of guard 1
+      await handler.handleCommitmentHash('1', otherCommitmentHashPayload, 1);
 
       expect(nativeSign).not.toHaveBeenCalled();
       const { transaction, release } = await handler.getQueuedTransaction(txId);
@@ -833,76 +936,99 @@ describe('MultiSigHandler', () => {
       expect(transaction.secret).toBeDefined();
       expect(mockedSendMessage).not.toHaveBeenCalled();
     });
+
+    /**
+     * @target MultiSigHandler.handleCommitmentHash should keep the recorded
+     * commitment hashes when locking fails
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock sendMessage
+     * - Mock its native signers
+     * - Mock the creation of stand-in commitments to throw once
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
+     * - Set system time to 0
+     * - Call generateCommitment as coordinator
+     * - Call handleCommitmentHash with the commitment hash of guard 1
+     * - Call handleCommitmentHash with the commitment hash of guard 2
+     * @expected
+     * - After the failure the hash of guard 1 should stay recorded, no lock
+     *   should be stored and sendMessage should not have been called
+     * - The commitment hash of guard 2 should be ignored and no Lock should be
+     *   sent
+     */
+    it('should keep the recorded commitment hashes when locking fails', async () => {
+      // - Generate a MultiSigHandler instance and mock sendMessage
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[0],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      // - Mock its native signers
+      TestUtils.mockNativeSigning(handler);
+      vi.spyOn(
+        MultiSigUtils,
+        // - Mock the creation of stand-in commitments to throw once
+        'standInCommitmentsToHintBag',
+      ).mockImplementationOnce(() => {
+        throw new Error('simulation failed');
+      });
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      // - Call generateCommitment as coordinator
+      await handler.generateCommitment(txId);
+      // - Call handleCommitmentHash with the commitment hash of guard 1
+      await handler.handleCommitmentHash('1', otherCommitmentHashPayload, 1);
+
+      const { transaction, release } = await handler.getQueuedTransaction(txId);
+      release();
+      expect(transaction.commitmentHashes[testPubs[1]]).toBeDefined();
+      expect(transaction.lock).toBeUndefined();
+      expect(mockedSendMessage).not.toHaveBeenCalled();
+
+      // - Call handleCommitmentHash with the commitment hash of guard 2
+      await handler.handleCommitmentHash(
+        '2',
+        TestUtils.generateCommitmentHashPayload(
+          txId,
+          TestUtils.generatePeerCommitment(testPubs[2]),
+        ),
+        2,
+      );
+      expect(transaction.commitmentHashes[testPubs[2]]).toBeUndefined();
+      expect(transaction.lock).toBeUndefined();
+      expect(mockedSendMessage).not.toHaveBeenCalled();
+    });
   });
 
-  describe('initiateSign', () => {
+  describe('handleLock', () => {
     /**
-     * @target MultiSigHandler.initiateSign should successfully sign the transaction
+     * @target MultiSigHandler.handleLock should store a valid lock and reveal
+     * the commitment to the coordinator
      * @dependencies MultiSigHandlerInstance
      * @scenario
-     * - Generate a MultiSigHandler instance
-     * - Call addTx with a test transaction, required signs, boxes, and dataBoxes
-     * - Set system time to the end of the turn 0 start delay
-     * - Call initiateSign with a test sender and payload
-     * @expected
-     * - The returned transaction should have coordinator property equal to -1
-     */
-    it('should successfully sign the transaction', async () => {
-      const simulatedSender = new SenderSimulated();
-      const handlers = await Promise.all(
-        testSecrets.map((secret) =>
-          TestUtils.generateMultiSigHandlerInstance(
-            secret,
-            simulatedSender.simulatedSender,
-            testPubs,
-          ),
-        ),
-      );
-      await simulatedSender.changeHandlers(handlers);
-      vi.setSystemTime(turnStartDelay);
-      await Promise.all(
-        handlers.map((handler) => {
-          return TestUtils.addTx(
-            handler,
-            reduced,
-            requiredSings,
-            boxes,
-            dataBoxes,
-          );
-        }),
-      );
-      await Promise.all(
-        handlers.map((handler) => {
-          return handler.sign(reduced, requiredSings, boxes, dataBoxes);
-        }),
-      );
-      const turnHandler = handlers[0];
-      const { transaction } = await turnHandler.getQueuedTransaction(
-        reduced.unsigned_tx().id().to_str(),
-      );
-
-      expect(transaction.coordinator).toEqual(-1);
-    });
-
-    /**
-     * @target MultiSigHandler.initiateSign should sign only once with each
-     * generated commitment
-     * @dependencies MultiSigHandlerInstance
-     * @scenario
-     * - Generate a MultiSigHandler instance and mock its native signer
-     * - Call addTx with a test transaction, required signs, boxes, and dataBoxes
+     * - Generate a MultiSigHandler instance and mock sendMessage
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
      * - Set system time to 0
      * - Call generateCommitment for coordinator 0
-     * - Call initiateSign with two payloads with different committed sets
-     * - Call generateCommitment for coordinator 0 again
-     * - Call initiateSign with the fresh commitment
+     * - Call handleLock with a lock of guard 0 and this guard from guard 0
      * @expected
-     * - The native signer should have been called once before the fresh
-     *   commitment and once after it
-     * - sendMessage should have been called once with Sign before the fresh
-     *   commitment and once after it
+     * - The tx should store the lock
+     * - sendMessage should have been called with Reveal, holding the
+     *   commitment of this guard, for the coordinator
      */
-    it('should sign only once with each generated commitment', async () => {
+    it('should store a valid lock and reveal the commitment to the coordinator', async () => {
+      // - Generate a MultiSigHandler instance and mock sendMessage
       const handler = await TestUtils.generateMultiSigHandlerInstance(
         testSecrets[1],
         vi.fn(),
@@ -913,44 +1039,701 @@ describe('MultiSigHandler', () => {
       vi.spyOn(handler as any, 'sendMessage').mockImplementation(
         mockedSendMessage,
       );
-      const nativeSign = vi
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        .spyOn((handler as any).getProver(), 'sign_reduced_transaction_multi')
-        .mockReturnValue({} as Transaction);
-      vi.spyOn(
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (handler as any).multiSigUtilsInstance,
-        'extract_hints',
-      ).mockResolvedValue(TransactionHintsBag.empty());
-      await TestUtils.addTx(handler, reduced, requiredSings, boxes, dataBoxes);
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
 
+      // - Set system time to 0
       vi.setSystemTime(0);
+      const { lock, myCommitment, transaction } = await TestUtils.commitAndLock(
+        handler,
+        txId,
+      );
+
+      // - Call generateCommitment for coordinator 0
+      // - Call handleLock with a lock of guard 0 and this guard from guard 0
+      expect(transaction.lock).toEqual(lock);
+      expect(mockedSendMessage).toHaveBeenCalledWith(
+        MessageType.Reveal,
+        { txId, commitment: myCommitment },
+        ['0'],
+        expect.anything(),
+      );
+    });
+
+    /**
+     * @target MultiSigHandler.handleLock should reject a second lock for the
+     * same commitment
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock sendMessage
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
+     * - Set system time to 0
+     * - Generate the commitment and accept a lock
+     * - Call handleLock with another valid lock holding the same hash of this
+     *   guard
+     * @expected
+     * - sendMessage should have been called once with Reveal
+     * - The tx should still store the first lock
+     */
+    it('should reject a second lock for the same commitment', async () => {
+      // - Generate a MultiSigHandler instance and mock sendMessage
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[1],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      const { lock, myCommitment, coordinatorCommitment, transaction } =
+        // - Generate the commitment and accept a lock
+        await TestUtils.commitAndLock(handler, txId);
+      const secondLock = TestUtils.generateLockPayload(
+        txId,
+        [0, 1],
+        [coordinatorCommitment, myCommitment],
+      );
+      // - Call handleLock with another valid lock holding the same hash of this
+      //   guard
+      await handler.handleLock('0', secondLock, 0);
+
+      expect(
+        mockedSendMessage.mock.calls.filter(
+          (args) => args[0] === MessageType.Reveal,
+        ).length,
+      ).toEqual(1);
+      expect(transaction.lock).toEqual(lock);
+    });
+
+    /**
+     * @target MultiSigHandler.handleLock should reject a lock from a guard that
+     * does not hold the turn
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock sendMessage
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
+     * - Set system time to 0
+     * - Call generateCommitment for coordinator 0
+     * - Call handleLock with a valid lock from guard 2
+     * @expected
+     * - The tx should store no lock
+     * - sendMessage should not have been called with Reveal
+     */
+    it('should reject a lock from a guard that does not hold the turn', async () => {
+      // - Generate a MultiSigHandler instance and mock sendMessage
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[1],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      // - Call generateCommitment for coordinator 0
+      await handler.generateCommitment(txId, 0);
+      const { transaction, release } = await handler.getQueuedTransaction(txId);
+      release();
+      const lock = TestUtils.generateLockPayload(
+        txId,
+        [2, 1],
+        [
+          TestUtils.generatePeerCommitment(testPubs[2]),
+          transaction.commitments[testPubs[1]],
+        ],
+      );
+      // - Call handleLock with a valid lock from guard 2
+      await handler.handleLock('2', lock, 2);
+
+      expect(transaction.lock).toBeUndefined();
+      expect(
+        mockedSendMessage.mock.calls.filter(
+          (args) => args[0] === MessageType.Reveal,
+        ).length,
+      ).toEqual(0);
+    });
+
+    /**
+     * @target MultiSigHandler.handleLock should reject a lock that does not
+     * contain the commitment hash of this guard
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock sendMessage
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
+     * - Set system time to 0
+     * - Call generateCommitment for coordinator 0
+     * - Call handleLock with a lock holding another hash for this guard
+     * @expected
+     * - The tx should store no lock
+     * - sendMessage should not have been called with Reveal
+     */
+    it('should reject a lock that does not contain the commitment hash of this guard', async () => {
+      // - Generate a MultiSigHandler instance and mock sendMessage
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[1],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      // - Call generateCommitment for coordinator 0
+      await handler.generateCommitment(txId, 0);
+      const { transaction, release } = await handler.getQueuedTransaction(txId);
+      release();
+      const lock = TestUtils.generateLockPayload(
+        txId,
+        [0, 1],
+        [
+          TestUtils.generatePeerCommitment(testPubs[0]),
+          TestUtils.generatePeerCommitment(testPubs[1]),
+        ],
+      );
+      // - Call handleLock with a lock holding another hash for this guard
+      await handler.handleLock('0', lock, 0);
+
+      expect(transaction.lock).toBeUndefined();
+      expect(
+        mockedSendMessage.mock.calls.filter(
+          (args) => args[0] === MessageType.Reveal,
+        ).length,
+      ).toEqual(0);
+    });
+
+    /**
+     * @target MultiSigHandler.handleLock should reject a lock with an invalid
+     * committed set
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock sendMessage
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
+     * - Set system time to 0
+     * - Call generateCommitment for coordinator 0
+     * - Call handleLock with locks which duplicate a committed index, have an
+     *   out-of-range index and have a wrong number of simulated entries
+     * @expected
+     * - The tx should store no lock
+     * - sendMessage should not have been called with Reveal
+     */
+    it('should reject a lock with an invalid committed set', async () => {
+      // - Generate a MultiSigHandler instance and mock sendMessage
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[1],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      // - Call generateCommitment for coordinator 0
       await handler.generateCommitment(txId, 0);
       const { transaction, release } = await handler.getQueuedTransaction(txId);
       release();
       const myCommitment = transaction.commitments[testPubs[1]];
-      await handler.initiateSign(
-        '0',
-        {
-          txId,
-          committedInds: [0, 1],
-          cmts: [otherCommitment, myCommitment],
-          simulated: [],
-          simulatedProofs: [],
-        },
-        0,
+      const coordinatorCommitment = TestUtils.generatePeerCommitment(
+        testPubs[0],
       );
-      await handler.initiateSign(
-        '0',
-        {
-          txId,
-          committedInds: [0, 1, 2],
-          cmts: [otherCommitment, myCommitment, otherCommitment],
-          simulated: [],
-          simulatedProofs: [],
-        },
-        0,
+      const validLock = TestUtils.generateLockPayload(
+        txId,
+        [0, 1],
+        [coordinatorCommitment, myCommitment],
       );
+      const invalidLocks = [
+        { ...validLock, committedInds: [1, 1] },
+        { ...validLock, committedInds: [0, testPubs.length] },
+        {
+          ...validLock,
+          simulated: validLock.simulated.slice(1),
+          simulatedProofs: validLock.simulatedProofs.slice(1),
+        },
+      ];
+      for (const invalidLock of invalidLocks) {
+        // - Call handleLock with locks which duplicate a committed index, have
+        //   an out-of-range index and have a wrong number of simulated entries
+        await handler.handleLock('0', invalidLock, 0);
+      }
+
+      expect(transaction.lock).toBeUndefined();
+      expect(
+        mockedSendMessage.mock.calls.filter(
+          (args) => args[0] === MessageType.Reveal,
+        ).length,
+      ).toEqual(0);
+    });
+
+    /**
+     * @target MultiSigHandler.handleLock should reject a lock from a turn holder
+     * that is not the coordinator of the transaction
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock sendMessage
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
+     * - Set system time to 0
+     * - Call generateCommitment for coordinator 0
+     * - Set system time to the turn of guard 2
+     * - Call handleLock with a valid lock from guard 2
+     * @expected
+     * - The tx should store no lock
+     * - sendMessage should not have been called with Reveal
+     */
+    it('should reject a lock from a turn holder that is not the coordinator of the transaction', async () => {
+      // - Generate a MultiSigHandler instance and mock sendMessage
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[1],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      // - Call generateCommitment for coordinator 0
+      await handler.generateCommitment(txId, 0);
+      const { transaction, release } = await handler.getQueuedTransaction(txId);
+      release();
+      // - Set system time to the turn of guard 2
+      vi.setSystemTime(2 * turnTime);
+      const lock = TestUtils.generateLockPayload(
+        txId,
+        [2, 1],
+        [
+          TestUtils.generatePeerCommitment(testPubs[2]),
+          transaction.commitments[testPubs[1]],
+        ],
+      );
+      // - Call handleLock with a valid lock from guard 2
+      await handler.handleLock('2', lock, 2);
+
+      expect(transaction.lock).toBeUndefined();
+      expect(
+        mockedSendMessage.mock.calls.filter(
+          (args) => args[0] === MessageType.Reveal,
+        ).length,
+      ).toEqual(0);
+    });
+  });
+
+  describe('handleReveal', () => {
+    /**
+     * @target MultiSigHandler.handleReveal should reject a reveal whose
+     * commitment hash does not match the locked hash
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock its native signers
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
+     * - Set system time to 0
+     * - Call generateCommitment as coordinator
+     * - Call handleCommitmentHash with the hash of a commitment of guard 1 to lock
+     * - Call handleReveal with another commitment of guard 1
+     * @expected
+     * - The revealed commitment should not be recorded
+     * - The native signer should not have been called
+     * - sendMessage should not have been called with InitiateSign
+     */
+    it('should reject a reveal whose commitment hash does not match the locked hash', async () => {
+      // - Generate a MultiSigHandler instance and mock its native signers
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[0],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      const nativeSign = TestUtils.mockNativeSigning(handler);
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      // - Call generateCommitment as coordinator
+      await handler.generateCommitment(txId);
+      const lockedCommitment = TestUtils.generatePeerCommitment(testPubs[1]);
+      // - Call handleCommitmentHash with the hash of a commitment of guard 1 to
+      //   lock
+      await handler.handleCommitmentHash(
+        '1',
+        TestUtils.generateCommitmentHashPayload(txId, lockedCommitment),
+        1,
+      );
+      // - Call handleReveal with another commitment of guard 1
+      await handler.handleReveal(
+        '1',
+        { txId, commitment: TestUtils.generatePeerCommitment(testPubs[1]) },
+        1,
+      );
+
+      const { transaction, release } = await handler.getQueuedTransaction(txId);
+      release();
+      expect(transaction.commitments[testPubs[1]]).toBeUndefined();
+      expect(nativeSign).not.toHaveBeenCalled();
+      expect(
+        mockedSendMessage.mock.calls.filter(
+          (args) => args[0] === MessageType.InitiateSign,
+        ).length,
+      ).toEqual(0);
+    });
+
+    /**
+     * @target MultiSigHandler.handleReveal should reject a reveal whose
+     * positions differ from the positions sent with the hash
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock its native signers
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
+     * - Set system time to 0
+     * - Call generateCommitment as coordinator
+     * - Call handleCommitmentHash with the hash of a commitment of guard 1 but
+     *   with other positions, to lock
+     * - Call handleReveal with the commitment of the locked hash
+     * @expected
+     * - The revealed commitment should not be recorded
+     * - The native signer should not have been called
+     * - sendMessage should not have been called with InitiateSign
+     */
+    it('should reject a reveal whose positions differ from the positions sent with the hash', async () => {
+      // - Generate a MultiSigHandler instance and mock its native signers
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[0],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      const nativeSign = TestUtils.mockNativeSigning(handler);
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      // - Call generateCommitment as coordinator
+      await handler.generateCommitment(txId);
+      const lockedCommitment = TestUtils.generatePeerCommitment(testPubs[1]);
+      // - Call handleCommitmentHash with the hash of a commitment of guard 1 but
+      //   with other positions, to lock
+      await handler.handleCommitmentHash(
+        '1',
+        {
+          ...TestUtils.generateCommitmentHashPayload(txId, lockedCommitment),
+          positions: MultiSigUtils.commitmentPositions(
+            TestUtils.generatePeerCommitment(testPubs[2]),
+          ),
+        },
+        1,
+      );
+      // - Call handleReveal with the commitment of the locked hash
+      await handler.handleReveal(
+        '1',
+        { txId, commitment: lockedCommitment },
+        1,
+      );
+
+      const { transaction, release } = await handler.getQueuedTransaction(txId);
+      release();
+      expect(transaction.commitments[testPubs[1]]).toBeUndefined();
+      expect(nativeSign).not.toHaveBeenCalled();
+      expect(
+        mockedSendMessage.mock.calls.filter(
+          (args) => args[0] === MessageType.InitiateSign,
+        ).length,
+      ).toEqual(0);
+    });
+
+    /**
+     * @target MultiSigHandler.handleReveal should ignore a reveal from a guard
+     * that is not committed
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock its native signers
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
+     * - Set system time to 0
+     * - Call generateCommitment as coordinator
+     * - Call handleCommitmentHash with the commitment hash of guard 1 to lock
+     * - Call handleReveal with a commitment of guard 3, which is not committed
+     * @expected
+     * - The tx should hold only the commitment of guard 0
+     * - The native signer should not have been called
+     * - sendMessage should not have been called with InitiateSign
+     */
+    it('should ignore a reveal from a guard that is not committed', async () => {
+      // - Generate a MultiSigHandler instance and mock its native signers
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[0],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      const nativeSign = TestUtils.mockNativeSigning(handler);
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      // - Call generateCommitment as coordinator
+      await handler.generateCommitment(txId);
+      // - Call handleCommitmentHash with the commitment hash of guard 1 to lock
+      await handler.handleCommitmentHash('1', otherCommitmentHashPayload, 1);
+      // - Call handleReveal with a commitment of guard 3, which is not
+      //   committed
+      await handler.handleReveal(
+        '3',
+        { txId, commitment: TestUtils.generatePeerCommitment(testPubs[3]) },
+        3,
+      );
+
+      const { transaction, release } = await handler.getQueuedTransaction(txId);
+      release();
+      expect(Object.keys(transaction.commitments)).toEqual([testPubs[0]]);
+      expect(nativeSign).not.toHaveBeenCalled();
+      expect(
+        mockedSendMessage.mock.calls.filter(
+          (args) => args[0] === MessageType.InitiateSign,
+        ).length,
+      ).toEqual(0);
+    });
+
+    /**
+     * @target MultiSigHandler.handleReveal should sign once and initiate sign
+     * when all committed peers revealed
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock its native signers
+     * - Call addTx with a test transaction, 3 required signs, boxes, and
+     *   dataBoxes
+     * - Set system time to 0
+     * - Call generateCommitment as coordinator
+     * - Call handleCommitmentHash with the commitment hashes of guards 1 and 2
+     * - Call handleReveal with the commitment of guard 1
+     * - Call handleReveal with the commitment of guard 2
+     * @expected
+     * - The native signer should not have been called after the first reveal
+     * - The native signer should have been called once after the last reveal
+     * - sendMessage should have been called once with InitiateSign holding
+     *   exactly the tx id and the commitments of the committed guards
+     */
+    it('should sign once and initiate sign when all committed peers revealed', async () => {
+      // - Generate a MultiSigHandler instance and mock its native signers
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[0],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      const nativeSign = TestUtils.mockNativeSigning(handler);
+      // - Call addTx with a test transaction, 3 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 3, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      // - Call generateCommitment as coordinator
+      await handler.generateCommitment(txId);
+      const { transaction, release } = await handler.getQueuedTransaction(txId);
+      release();
+      const myCommitment = transaction.commitments[testPubs[0]];
+      const commitments = [1, 2].map((ind) =>
+        TestUtils.generatePeerCommitment(testPubs[ind]),
+      );
+      for (const ind of [1, 2]) {
+        // - Call handleCommitmentHash with the commitment hashes of guards 1 and 2
+        await handler.handleCommitmentHash(
+          `${ind}`,
+          TestUtils.generateCommitmentHashPayload(txId, commitments[ind - 1]),
+          ind,
+        );
+      }
+      // - Call handleReveal with the commitment of guard 1
+      await handler.handleReveal('1', { txId, commitment: commitments[0] }, 1);
+      expect(nativeSign).not.toHaveBeenCalled();
+      // - Call handleReveal with the commitment of guard 2
+      await handler.handleReveal('2', { txId, commitment: commitments[1] }, 2);
+
+      expect(nativeSign).toHaveBeenCalledTimes(1);
+      const initiateSignCalls = mockedSendMessage.mock.calls.filter(
+        (args) => args[0] === MessageType.InitiateSign,
+      );
+      expect(initiateSignCalls.length).toEqual(1);
+      expect(initiateSignCalls[0][1]).toEqual({
+        txId,
+        cmts: [myCommitment, ...commitments],
+      });
+    });
+
+    /**
+     * @target MultiSigHandler.handleReveal should not reuse the commitment when
+     * signing fails after using it
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock its native signers
+     * - Mock hint extraction to succeed for the simulation and then fail
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
+     * - Set system time to 0
+     * - Call generateCommitment as coordinator
+     * - Call handleCommitmentHash with the commitment hash of guard 1 to lock
+     * - Call handleReveal with the commitment of guard 1
+     * @expected
+     * - The native signer should have been called once
+     * - The tx should have no commitment secret
+     * - sendMessage should not have been called with InitiateSign
+     */
+    it('should not reuse the commitment when signing fails after using it', async () => {
+      // - Generate a MultiSigHandler instance and mock its native signers
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[0],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      const nativeSign = TestUtils.mockNativeSigning(handler);
+      vi.spyOn(
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (handler as any).multiSigUtilsInstance,
+        // - Mock hint extraction to succeed for the simulation and then fail
+        'extract_hints',
+      )
+        .mockReset()
+        .mockResolvedValueOnce(TransactionHintsBag.empty())
+        .mockRejectedValueOnce(new Error('extraction failed'));
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      // - Call generateCommitment as coordinator
+      await handler.generateCommitment(txId);
+      // - Call handleCommitmentHash with the commitment hash of guard 1 to lock
+      await handler.handleCommitmentHash('1', otherCommitmentHashPayload, 1);
+      // - Call handleReveal with the commitment of guard 1
+      await handler.handleReveal('1', { txId, commitment: otherCommitment }, 1);
+
+      const { transaction, release } = await handler.getQueuedTransaction(txId);
+      release();
+      expect(nativeSign).toHaveBeenCalledTimes(1);
+      expect(transaction.secret).toBeUndefined();
+      expect(
+        mockedSendMessage.mock.calls.filter(
+          (args) => args[0] === MessageType.InitiateSign,
+        ).length,
+      ).toEqual(0);
+    });
+  });
+
+  describe('initiateSign', () => {
+    /**
+     * @target MultiSigHandler.initiateSign should sign only once with each
+     * generated commitment
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock its native signer
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
+     * - Set system time to 0
+     * - Generate a commitment for coordinator 0 and accept a lock
+     * - Call initiateSign twice with the locked commitments
+     * - Generate a fresh commitment, accept a new lock and call initiateSign
+     * @expected
+     * - The native signer should have been called once before the fresh
+     *   commitment and once after it
+     * - sendMessage should have been called once with Sign before the fresh
+     *   commitment and once after it
+     */
+    it('should sign only once with each generated commitment', async () => {
+      // - Generate a MultiSigHandler instance and mock its native signer
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[1],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      const nativeSign = TestUtils.mockNativeSigning(handler);
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      // - Generate a commitment for coordinator 0 and accept a lock
+      const first = await TestUtils.commitAndLock(handler, txId);
+      const firstPayload = {
+        txId,
+        cmts: [first.coordinatorCommitment, first.myCommitment],
+      };
+      // - Call initiateSign twice with the locked commitments
+      await handler.initiateSign('0', firstPayload, 0);
+      await handler.initiateSign('0', firstPayload, 0);
 
       const signMessagesCount = () =>
         mockedSendMessage.mock.calls.filter(
@@ -959,16 +1742,11 @@ describe('MultiSigHandler', () => {
       expect(nativeSign).toHaveBeenCalledTimes(1);
       expect(signMessagesCount()).toEqual(1);
 
-      await handler.generateCommitment(txId, 0);
+      // - Generate a fresh commitment, accept a new lock and call initiateSign
+      const second = await TestUtils.commitAndLock(handler, txId);
       await handler.initiateSign(
         '0',
-        {
-          txId,
-          committedInds: [0, 1],
-          cmts: [otherCommitment, transaction.commitments[testPubs[1]]],
-          simulated: [],
-          simulatedProofs: [],
-        },
+        { txId, cmts: [second.coordinatorCommitment, second.myCommitment] },
         0,
       );
 
@@ -983,16 +1761,18 @@ describe('MultiSigHandler', () => {
      * @scenario
      * - Generate a MultiSigHandler instance and mock its native signer
      * - Mock hint extraction to fail once
-     * - Call addTx with a test transaction, required signs, boxes, and dataBoxes
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
      * - Set system time to 0
-     * - Call generateCommitment for coordinator 0
-     * - Call initiateSign twice with the same payload
+     * - Generate a commitment for coordinator 0 and accept a lock
+     * - Call initiateSign twice with the locked commitments
      * @expected
      * - The native signer should have been called once
      * - The tx should have no commitment secret
      * - sendMessage should not have been called with Sign
      */
     it('should not reuse the commitment when signing fails after using it', async () => {
+      // - Generate a MultiSigHandler instance and mock its native signer
       const handler = await TestUtils.generateMultiSigHandlerInstance(
         testSecrets[1],
         vi.fn(),
@@ -1003,30 +1783,27 @@ describe('MultiSigHandler', () => {
       vi.spyOn(handler as any, 'sendMessage').mockImplementation(
         mockedSendMessage,
       );
-      const nativeSign = vi
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        .spyOn((handler as any).getProver(), 'sign_reduced_transaction_multi')
-        .mockReturnValue({} as Transaction);
+      const nativeSign = TestUtils.mockNativeSigning(handler);
       vi.spyOn(
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (handler as any).multiSigUtilsInstance,
+        // - Mock hint extraction to fail once
         'extract_hints',
       )
+        .mockReset()
         .mockRejectedValueOnce(new Error('extraction failed'))
         .mockResolvedValue(TransactionHintsBag.empty());
-      await TestUtils.addTx(handler, reduced, requiredSings, boxes, dataBoxes);
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
 
+      // - Set system time to 0
       vi.setSystemTime(0);
-      await handler.generateCommitment(txId, 0);
-      const { transaction, release } = await handler.getQueuedTransaction(txId);
-      release();
-      const payload: InitiateSignPayload = {
-        txId,
-        committedInds: [0, 1],
-        cmts: [otherCommitment, transaction.commitments[testPubs[1]]],
-        simulated: [],
-        simulatedProofs: [],
-      };
+      const { coordinatorCommitment, myCommitment, transaction } =
+        // - Generate a commitment for coordinator 0 and accept a lock
+        await TestUtils.commitAndLock(handler, txId);
+      const payload = { txId, cmts: [coordinatorCommitment, myCommitment] };
+      // - Call initiateSign twice with the locked commitments
       await handler.initiateSign('0', payload, 0);
       await handler.initiateSign('0', payload, 0);
 
@@ -1047,7 +1824,7 @@ describe('MultiSigHandler', () => {
      * - Generate a MultiSigHandler instance and mock its native signer
      * - Call addTx with a test transaction, required signs, boxes, and dataBoxes
      * - Set system time to 0
-     * - Call generateCommitment for coordinator 0
+     * - Generate a commitment for coordinator 0 and accept a lock
      * - Set system time to the turn of guard 2
      * - Call initiateSign from guard 2
      * @expected
@@ -1055,6 +1832,7 @@ describe('MultiSigHandler', () => {
      * - The tx should still have its commitment secret
      */
     it('should not sign when the sender is not the coordinator of the transaction', async () => {
+      // - Generate a MultiSigHandler instance and mock its native signer
       const handler = await TestUtils.generateMultiSigHandlerInstance(
         testSecrets[1],
         vi.fn(),
@@ -1062,26 +1840,22 @@ describe('MultiSigHandler', () => {
       );
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       vi.spyOn(handler as any, 'sendMessage').mockImplementation(vi.fn());
-      const nativeSign = vi
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        .spyOn((handler as any).getProver(), 'sign_reduced_transaction_multi')
-        .mockReturnValue({} as Transaction);
-      await TestUtils.addTx(handler, reduced, requiredSings, boxes, dataBoxes);
+      const nativeSign = TestUtils.mockNativeSigning(handler);
+      // - Call addTx with a test transaction, required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
 
+      // - Set system time to 0
       vi.setSystemTime(0);
-      await handler.generateCommitment(txId, 0);
-      const { transaction, release } = await handler.getQueuedTransaction(txId);
-      release();
+      const { coordinatorCommitment, myCommitment, transaction } =
+        // - Generate a commitment for coordinator 0 and accept a lock
+        await TestUtils.commitAndLock(handler, txId);
+      // - Set system time to the turn of guard 2
       vi.setSystemTime(2 * turnTime);
+      // - Call initiateSign from guard 2
       await handler.initiateSign(
         '2',
-        {
-          txId,
-          committedInds: [2, 1],
-          cmts: [otherCommitment, transaction.commitments[testPubs[1]]],
-          simulated: [],
-          simulatedProofs: [],
-        },
+        { txId, cmts: [coordinatorCommitment, myCommitment] },
         2,
       );
 
@@ -1090,21 +1864,22 @@ describe('MultiSigHandler', () => {
     });
 
     /**
-     * @target MultiSigHandler.initiateSign should not sign when the committed
-     * guards of the request are invalid
+     * @target MultiSigHandler.initiateSign should not sign when the number of
+     * commitments of the request does not match the lock
      * @dependencies MultiSigHandlerInstance
      * @scenario
      * - Generate a MultiSigHandler instance and mock its native signer
-     * - Call addTx with a test transaction, required signs, boxes, and dataBoxes
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
      * - Set system time to 0
-     * - Call generateCommitment for coordinator 0
-     * - Call initiateSign with payloads which duplicate a committed guard and
-     *   mismatch the commitments count
+     * - Generate a commitment for coordinator 0 and accept a lock
+     * - Call initiateSign with fewer and more commitments than locked
      * @expected
      * - The native signer should not have been called
      * - The tx should still have its commitment secret
      */
-    it('should not sign when the committed guards of the request are invalid', async () => {
+    it('should not sign when the number of commitments of the request does not match the lock', async () => {
+      // - Generate a MultiSigHandler instance and mock its native signer
       const handler = await TestUtils.generateMultiSigHandlerInstance(
         testSecrets[1],
         vi.fn(),
@@ -1112,29 +1887,26 @@ describe('MultiSigHandler', () => {
       );
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       vi.spyOn(handler as any, 'sendMessage').mockImplementation(vi.fn());
-      const nativeSign = vi
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        .spyOn((handler as any).getProver(), 'sign_reduced_transaction_multi')
-        .mockReturnValue({} as Transaction);
-      await TestUtils.addTx(handler, reduced, requiredSings, boxes, dataBoxes);
+      const nativeSign = TestUtils.mockNativeSigning(handler);
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
 
+      // - Set system time to 0
       vi.setSystemTime(0);
-      await handler.generateCommitment(txId, 0);
-      const { transaction, release } = await handler.getQueuedTransaction(txId);
-      release();
-      const myCommitment = transaction.commitments[testPubs[1]];
-      const invalidPayloads: Array<
-        Pick<InitiateSignPayload, 'committedInds' | 'cmts'>
-      > = [
-        { committedInds: [1, 1], cmts: [myCommitment, myCommitment] },
-        { committedInds: [1, 0], cmts: [myCommitment] },
+      const { coordinatorCommitment, myCommitment, transaction } =
+        // - Generate a commitment for coordinator 0 and accept a lock
+        await TestUtils.commitAndLock(handler, txId);
+      const invalidPayloads = [
+        { txId, cmts: [myCommitment] },
+        {
+          txId,
+          cmts: [coordinatorCommitment, myCommitment, otherCommitment],
+        },
       ];
       for (const invalidPayload of invalidPayloads) {
-        await handler.initiateSign(
-          '0',
-          { txId, ...invalidPayload, simulated: [], simulatedProofs: [] },
-          0,
-        );
+        // - Call initiateSign with fewer and more commitments than locked
+        await handler.initiateSign('0', invalidPayload, 0);
       }
 
       expect(nativeSign).not.toHaveBeenCalled();
@@ -1142,21 +1914,136 @@ describe('MultiSigHandler', () => {
     });
 
     /**
-     * @target MultiSigHandler.initiateSign should not sign when the request
-     * does not include the current commitment of this guard
+     * @target MultiSigHandler.initiateSign should not sign when a commitment
+     * does not match its locked hash
      * @dependencies MultiSigHandlerInstance
      * @scenario
      * - Generate a MultiSigHandler instance and mock its native signer
-     * - Call addTx with a test transaction, required signs, boxes, and dataBoxes
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
      * - Set system time to 0
-     * - Call generateCommitment for coordinator 0
-     * - Call initiateSign with payloads which replace its commitment and
-     *   omit it
+     * - Generate a commitment for coordinator 0 and accept a lock
+     * - Call initiateSign with its own commitment and a commitment of the
+     *   coordinator other than the locked one
      * @expected
      * - The native signer should not have been called
-     * - The tx should still have its commitment secret
+     * - sendMessage should not have been called with Sign
      */
-    it('should not sign when the request does not include the current commitment of this guard', async () => {
+    it('should not sign when a commitment does not match its locked hash', async () => {
+      // - Generate a MultiSigHandler instance and mock its native signer
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[1],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      const nativeSign = TestUtils.mockNativeSigning(handler);
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      // - Generate a commitment for coordinator 0 and accept a lock
+      const { myCommitment } = await TestUtils.commitAndLock(handler, txId);
+      // - Call initiateSign with its own commitment and a commitment of the
+      //   coordinator other than the locked one
+      await handler.initiateSign(
+        '0',
+        {
+          txId,
+          cmts: [TestUtils.generatePeerCommitment(testPubs[0]), myCommitment],
+        },
+        0,
+      );
+
+      expect(nativeSign).not.toHaveBeenCalled();
+      expect(
+        mockedSendMessage.mock.calls.filter(
+          (args) => args[0] === MessageType.Sign,
+        ).length,
+      ).toEqual(0);
+    });
+
+    /**
+     * @target MultiSigHandler.initiateSign should not sign when no lock is
+     * stored
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock its native signer
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
+     * - Set system time to 0
+     * - Call generateCommitment for coordinator 0
+     * - Call initiateSign with its own commitment and a commitment of the
+     *   coordinator
+     * @expected
+     * - The native signer should not have been called
+     * - sendMessage should not have been called with Sign
+     */
+    it('should not sign when no lock is stored', async () => {
+      // - Generate a MultiSigHandler instance and mock its native signer
+      const handler = await TestUtils.generateMultiSigHandlerInstance(
+        testSecrets[1],
+        vi.fn(),
+        testPubs,
+      );
+      const mockedSendMessage = vi.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(handler as any, 'sendMessage').mockImplementation(
+        mockedSendMessage,
+      );
+      const nativeSign = TestUtils.mockNativeSigning(handler);
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
+
+      // - Set system time to 0
+      vi.setSystemTime(0);
+      // - Call generateCommitment for coordinator 0
+      await handler.generateCommitment(txId, 0);
+      const { transaction, release } = await handler.getQueuedTransaction(txId);
+      release();
+      // - Call initiateSign with its own commitment and a commitment of the
+      //   coordinator
+      await handler.initiateSign(
+        '0',
+        {
+          txId,
+          cmts: [otherCommitment, transaction.commitments[testPubs[1]]],
+        },
+        0,
+      );
+
+      expect(nativeSign).not.toHaveBeenCalled();
+      expect(
+        mockedSendMessage.mock.calls.filter(
+          (args) => args[0] === MessageType.Sign,
+        ).length,
+      ).toEqual(0);
+    });
+
+    /**
+     * @target MultiSigHandler.initiateSign should sign with the simulated data
+     * of the stored lock
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate a MultiSigHandler instance and mock its native signer
+     * - Call addTx with a test transaction, 2 required signs, boxes, and
+     *   dataBoxes
+     * - Set system time to 0
+     * - Generate a commitment for coordinator 0 and accept a lock
+     * - Call initiateSign with the locked commitments
+     * @expected
+     * - The hint bag given to the native signer should contain the simulated
+     *   commitments and proofs of the lock for the absent guards
+     */
+    it('should sign with the simulated data of the stored lock', async () => {
+      // - Generate a MultiSigHandler instance and mock its native signer
       const handler = await TestUtils.generateMultiSigHandlerInstance(
         testSecrets[1],
         vi.fn(),
@@ -1164,32 +2051,50 @@ describe('MultiSigHandler', () => {
       );
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       vi.spyOn(handler as any, 'sendMessage').mockImplementation(vi.fn());
-      const nativeSign = vi
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        .spyOn((handler as any).getProver(), 'sign_reduced_transaction_multi')
-        .mockReturnValue({} as Transaction);
-      await TestUtils.addTx(handler, reduced, requiredSings, boxes, dataBoxes);
+      const nativeSign = TestUtils.mockNativeSigning(handler);
+      // - Call addTx with a test transaction, 2 required signs, boxes, and
+      //   dataBoxes
+      await TestUtils.addTx(handler, reduced, 2, boxes, dataBoxes);
 
+      // - Set system time to 0
       vi.setSystemTime(0);
-      await handler.generateCommitment(txId, 0);
-      const { transaction, release } = await handler.getQueuedTransaction(txId);
-      release();
-      const invalidPayloads: Array<
-        Pick<InitiateSignPayload, 'committedInds' | 'cmts'>
-      > = [
-        { committedInds: [0, 1], cmts: [otherCommitment, otherCommitment] },
-        { committedInds: [0], cmts: [otherCommitment] },
-      ];
-      for (const invalidPayload of invalidPayloads) {
-        await handler.initiateSign(
-          '0',
-          { txId, ...invalidPayload, simulated: [], simulatedProofs: [] },
-          0,
-        );
-      }
+      const { lock, coordinatorCommitment, myCommitment } =
+        // - Generate a commitment for coordinator 0 and accept a lock
+        await TestUtils.commitAndLock(handler, txId);
+      // - Call initiateSign with the locked commitments
+      await handler.initiateSign(
+        '0',
+        { txId, cmts: [coordinatorCommitment, myCommitment] },
+        0,
+      );
 
-      expect(nativeSign).not.toHaveBeenCalled();
-      expect(transaction.secret).toBeDefined();
+      expect(nativeSign).toHaveBeenCalledTimes(1);
+      const bag = (
+        nativeSign.mock.calls[0][1] as TransactionHintsBag
+      ).to_json() as CommitmentJson;
+      const absentPubs = testPubs.filter((pub, ind) => ![0, 1].includes(ind));
+      const simulatedCommitments = bag.publicHints['0']
+        .filter((hint) => hint.hint === 'cmtSimulated')
+        .map((hint) => ({ pub: hint.pubkey.h, a: hint.a }));
+      const simulatedProofs = bag.secretHints['0']
+        .filter((hint) => hint.hint === 'proofSimulated')
+        .map((hint) => ({ pub: hint.pubkey.h, proof: hint.proof }));
+      // the order of hints in the bag is not significant
+      expect(simulatedCommitments).toEqual(
+        expect.arrayContaining(
+          absentPubs.map((pub, k) => ({ pub, a: lock.simulated[k]['0'][0].a })),
+        ),
+      );
+      expect(simulatedCommitments.length).toEqual(absentPubs.length);
+      expect(simulatedProofs).toEqual(
+        expect.arrayContaining(
+          absentPubs.map((pub, k) => ({
+            pub,
+            proof: lock.simulatedProofs[k]['0'][0].proof,
+          })),
+        ),
+      );
+      expect(simulatedProofs.length).toEqual(absentPubs.length);
     });
   });
 
@@ -1252,6 +2157,69 @@ describe('MultiSigHandler', () => {
   });
 
   describe('sign', () => {
+    /**
+     * @target MultiSigHandler.sign should successfully sign the transaction
+     * @dependencies MultiSigHandlerInstance
+     * @scenario
+     * - Generate MultiSigHandler instances for all test guards connected by a
+     *   simulated sender
+     * - Set system time to the end of the turn 0 start delay
+     * - Call addTx on every handler with a test transaction, required signs,
+     *   boxes, and dataBoxes
+     * - Call sign on every handler with a test transaction, required signs,
+     *   boxes, and dataBoxes
+     * - Get the queued transaction of the turn guard
+     * @expected
+     * - The queued transaction of the turn guard should have coordinator
+     *   property equal to -1
+     */
+    it('should successfully sign the transaction', async () => {
+      // - Generate MultiSigHandler instances for all test guards connected by a
+      //   simulated sender
+      const simulatedSender = new SenderSimulated();
+      const handlers = await Promise.all(
+        testSecrets.map((secret) =>
+          TestUtils.generateMultiSigHandlerInstance(
+            secret,
+            simulatedSender.simulatedSender,
+            testPubs,
+          ),
+        ),
+      );
+      await simulatedSender.changeHandlers(handlers);
+
+      // - Set system time to the end of the turn 0 start delay
+      vi.setSystemTime(turnStartDelay);
+      // - Call addTx on every handler with a test transaction, required signs,
+      //   boxes, and dataBoxes
+      await Promise.all(
+        handlers.map((handler) => {
+          return TestUtils.addTx(
+            handler,
+            reduced,
+            requiredSings,
+            boxes,
+            dataBoxes,
+          );
+        }),
+      );
+      // - Call sign on every handler with a test transaction, required signs,
+      //   boxes, and dataBoxes
+      await Promise.all(
+        handlers.map((handler) => {
+          return handler.sign(reduced, requiredSings, boxes, dataBoxes);
+        }),
+      );
+
+      // - Get the queued transaction of the turn guard
+      const turnHandler = handlers[0];
+      const { transaction } = await turnHandler.getQueuedTransaction(
+        reduced.unsigned_tx().id().to_str(),
+      );
+
+      expect(transaction.coordinator).toEqual(-1);
+    });
+
     /**
      * @target MultiSigHandler.sign should wait for the remaining start delay
      * of the turn and then start a round

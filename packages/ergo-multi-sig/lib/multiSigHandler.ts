@@ -12,18 +12,26 @@ import {
 } from './const';
 import { MultiSigUtils } from './multiSigUtils';
 import {
-  CommitmentPayload,
+  CommitmentHashPayload,
   ErgoMultiSigConfig,
   GenerateCommitmentPayload,
   InitiateSignPayload,
+  LockPayload,
   MessageType,
-  PublishedCommitment,
+  RevealPayload,
   SignedTxPayload,
   Signer,
   SignPayload,
   TxQueued,
 } from './types';
 
+/**
+ * Coordinates Ergo multi-sig rounds. The guard with the current turn
+ * (coordinator) drives a commit-reveal flow so that no nonce point or simulated
+ * proof can be chosen after another nonce point is known:
+ * generateCommitment -> commitmentHash (hash and positions) -> lock (signer set and
+ * simulated proofs) -> reveal (commitment) -> initiateSign -> sign -> signedTx.
+ */
 export class MultiSigHandler extends Communicator {
   /**
    * version of the ergo multi-sig protocol's message envelope and semantics,
@@ -186,7 +194,7 @@ export class MultiSigHandler extends Communicator {
           dataBoxes: [],
           signs: {},
           commitments: {},
-          commitmentSigns: {},
+          commitmentHashes: {},
           createTime: new Date().getTime(),
           requiredSigner: 0,
           coordinator: -1,
@@ -210,29 +218,41 @@ export class MultiSigHandler extends Communicator {
     transaction.coordinator = -1;
     transaction.simulatedBag = wasm.TransactionHintsBag.empty();
     transaction.commitments = {};
-    transaction.commitmentSigns = {};
+    transaction.commitmentHashes = {};
+    transaction.ownCommitmentHash = undefined;
+    transaction.lock = undefined;
     transaction.signs = {};
   };
 
   /**
-   * check if committed indexes of an initiate sign payload are distinct valid
-   * peer indexes, each with exactly one commitment
-   * @param payload initiate sign payload
+   * check that a lock payload is well-formed: committed indexes are distinct
+   * valid peer indexes, one commitment hash per index, exactly the required
+   * number of signers, and one simulated commitment and proof for each of the
+   * other guards (the contents of the hashes and simulated data are not checked)
+   * @param payload lock payload
    * @param peersCount number of peers
+   * @param requiredSigner number of required signers
    */
   private isValidCommittedSet = (
-    payload: InitiateSignPayload,
+    payload: LockPayload,
     peersCount: number,
+    requiredSigner: number,
   ): boolean => {
-    const { committedInds, cmts } = payload;
+    const { committedInds, commitmentHashes, simulated, simulatedProofs } =
+      payload;
     return (
       Array.isArray(committedInds) &&
-      Array.isArray(cmts) &&
-      committedInds.length === cmts.length &&
+      Array.isArray(commitmentHashes) &&
+      committedInds.length === requiredSigner &&
+      commitmentHashes.length === committedInds.length &&
       new Set(committedInds).size === committedInds.length &&
       committedInds.every(
         (ind) => Number.isInteger(ind) && ind >= 0 && ind < peersCount,
-      )
+      ) &&
+      Array.isArray(simulated) &&
+      Array.isArray(simulatedProofs) &&
+      simulated.length === peersCount - committedInds.length &&
+      simulatedProofs.length === simulated.length
     );
   };
 
@@ -302,7 +322,8 @@ export class MultiSigHandler extends Communicator {
   };
 
   /**
-   * generating commitment for transaction in the queue by id and send it to the coordinator
+   * generating commitment for transaction in the queue by id and send its hash to the coordinator.
+   * The commitment itself stays secret until the coordinator locks the signer set (see `handleLock`).
    * @param txId transaction id to generate commitment for
    * @param coordinatorIndex the index of the coordinator (undefined if self-initiated as coordinator)
    * @returns true if a new commitment is generated
@@ -323,7 +344,7 @@ export class MultiSigHandler extends Communicator {
     // otherwise it is self-initiated, and we are the coordinator
     const coordinator = coordinatorIndex ?? (await this.getIndex());
 
-    let publishCommitments: PublishedCommitment | undefined;
+    let commitmentHashPayload: CommitmentHashPayload | undefined;
     const release = await this.semaphore.acquire();
     try {
       const transaction = this.transactions.get(txId);
@@ -365,14 +386,26 @@ export class MultiSigHandler extends Communicator {
       // self-initiated round can be retried
       transaction.coordinator = coordinator;
       transaction.secret = secret;
+      // a new commitment generation never inherits a lock of an older one
+      transaction.lock = undefined;
 
       // publishable commitment
       const myPub = this.getPk();
-      publishCommitments = MultiSigUtils.toReducedPublishedCommitments(
+      const publishCommitments = MultiSigUtils.toReducedPublishedCommitments(
         secret,
         myPub,
       );
+      const commitmentHash = MultiSigUtils.commitmentHash(publishCommitments);
+      const positions = MultiSigUtils.commitmentPositions(publishCommitments);
       transaction.commitments[myPub] = publishCommitments;
+      transaction.ownCommitmentHash = commitmentHash;
+      if (coordinatorIndex === undefined) {
+        transaction.commitmentHashes[myPub] = {
+          hash: commitmentHash,
+          positions,
+        };
+      }
+      commitmentHashPayload = { txId, commitmentHash, positions };
     } finally {
       this.logger.debug(
         `Releasing semaphore after generating commitment for tx [${txId}]`,
@@ -380,21 +413,18 @@ export class MultiSigHandler extends Communicator {
       release();
     }
 
-    // Send commitment to the coordinator if this was requested by another peer
+    // Send commitment hash to the coordinator if this was requested by another peer
     if (coordinatorIndex !== undefined) {
       const coordinatorId = (await this.peersWithIds()).find(
         (p, i) => i === coordinatorIndex,
       )?.id;
       if (coordinatorId) {
         this.logger.debug(
-          `New commitment generated for tx [${txId}]. Sending to coordinator (index: ${coordinatorIndex})...`,
+          `New commitment generated for tx [${txId}]. Sending its hash to coordinator (index: ${coordinatorIndex})...`,
         );
         await this.sendMessage(
-          MessageType.Commitment,
-          {
-            txId: txId,
-            commitment: publishCommitments,
-          },
+          MessageType.CommitmentHash,
+          commitmentHashPayload,
           [coordinatorId],
           this.getDate(),
         );
@@ -408,196 +438,459 @@ export class MultiSigHandler extends Communicator {
   };
 
   /**
-   * handle verified commitment message from other guards
-   * if enough commitments, it will initiate signing
-   * @param sender sender for this commitment
-   * @param payload user commitment
-   * @param signature signature for this commitment message
-   * @param index index of the guard that sent the commitment
+   * handle commitment hash messages from other guards (coordinator only).
+   * When enough hashes are received, it locks the signer set together with
+   * the simulated proofs of the absent guards, before any commitment is revealed.
+   * The simulation uses only random stand-ins for the real commitments.
+   * @param sender sender of this commitment hash
+   * @param payload commitment hash and positions
+   * @param index index of the guard that sent the commitment hash
    */
-  handleCommitment = async (
+  handleCommitmentHash = async (
     sender: string,
-    payload: CommitmentPayload,
-    signature: string,
+    payload: CommitmentHashPayload,
     index: number,
   ): Promise<void> => {
-    if (payload.txId) {
-      const pub = this.ergoGuardPks[index];
+    if (!payload.txId) return;
+    const pub = this.ergoGuardPks[index];
+    let lockPayload: LockPayload | undefined;
+    let toSendPeers: string[] = [];
 
+    const { transaction, release } = await this.getQueuedTransaction(
+      payload.txId,
+    );
+    try {
+      if (transaction.tx === undefined) {
+        this.logger.debug(
+          `Received commitment hash for tx [${payload.txId}] but the transaction is not properly in the queue yet.`,
+        );
+        return;
+      }
+
+      // Check if I'm the coordinator for this transaction
+      const myIndex = await this.getIndex();
+      if (transaction.coordinator !== myIndex) {
+        this.logger.debug(
+          `Received commitment hash from [${sender}] for tx [${payload.txId}] but this guard is not the coordinator. Coordinator index: ${transaction.coordinator}, my index: ${myIndex}.`,
+        );
+        return;
+      }
+      if (transaction.secret === undefined) {
+        this.logger.warn(
+          `Received commitment hash for tx [${payload.txId}] but this guard has not generated its own commitment for this round.`,
+        );
+        return;
+      }
+      // once locked or when enough hashes are recorded, new commitment hashes are not processed
+      if (
+        transaction.lock !== undefined ||
+        Object.keys(transaction.commitmentHashes).length >=
+          transaction.requiredSigner
+      ) {
+        this.logger.debug(
+          `Ignored commitment hash from [${sender}] for tx [${payload.txId}]: enough commitment hashes are already received or the signer set is locked.`,
+        );
+        return;
+      }
+      if (!pub || transaction.commitmentHashes[pub] !== undefined) {
+        this.logger.warn(
+          `Ignored commitment hash from [${sender}] for tx [${payload.txId}]: duplicate or unknown sender.`,
+        );
+        return;
+      }
+
+      try {
+        transaction.commitmentHashes[pub] = {
+          hash: payload.commitmentHash,
+          positions: payload.positions,
+        };
+        const willSignPubs = Object.keys(transaction.commitmentHashes);
+        this.logger.info(
+          `Received commitment hash from [${index}] for tx [${payload.txId}]. (${willSignPubs.length}/${transaction.requiredSigner})`,
+        );
+        if (willSignPubs.length < transaction.requiredSigner) return;
+
+        // peers only accept lock in this guard's turn
+        if (myIndex !== this.getCurrentTurnInd()) {
+          this.logger.debug(
+            `Tx [${payload.txId}] has enough commitment hashes but it's not this guard's turn anymore. Skipped locking.`,
+          );
+          return;
+        }
+        const myPub = this.getPk();
+        const committedInds = willSignPubs.map((pub) =>
+          this.ergoGuardPks.indexOf(pub),
+        );
+        this.logger.info(
+          `Tx [${payload.txId}] has enough commitment hashes. Indexes: [${committedInds}]`,
+        );
+        const simulated = this.ergoGuardPks.filter(
+          (pub) => !willSignPubs.includes(pub),
+        );
+
+        toSendPeers = (await this.peersWithIds())
+          .filter(
+            (peer) => willSignPubs.includes(peer.pub) && peer.pub !== myPub,
+          )
+          .map((peer) => peer.id)
+          .filter((id): id is string => id !== undefined);
+
+        // simulate the absent guards with random stand-ins for all signers;
+        // the real commitments are not revealed yet
+        const inputLen = transaction.tx.unsigned_tx().inputs().len();
+        const standIns = MultiSigUtils.standInCommitmentsToHintBag(
+          willSignPubs.map(
+            (pub) => transaction.commitmentHashes[pub].positions,
+          ),
+          willSignPubs,
+          inputLen,
+        );
+        const signedTxSim =
+          MultiSigUtils.getEmptyProver().sign_reduced_transaction_multi(
+            transaction.tx,
+            standIns,
+          );
+        const simHints = await this.multiSigUtilsInstance.extract_hints(
+          signedTxSim,
+          transaction.boxes,
+          transaction.dataBoxes,
+          [],
+          simulated,
+        );
+
+        transaction.simulatedBag = simHints;
+        // assigned last: nothing after it can throw, so a failure never leaves a
+        // half-built lock behind
+        transaction.lock = {
+          txId: payload.txId,
+          committedInds,
+          commitmentHashes: willSignPubs.map(
+            (pub) => transaction.commitmentHashes[pub].hash,
+          ),
+          simulated: MultiSigUtils.toReducedPublishedCommitmentsArray(
+            simHints,
+            simulated,
+          ),
+          simulatedProofs: MultiSigUtils.toReducedPublishedProofsArray(
+            simHints,
+            simulated,
+          ),
+        };
+        lockPayload = transaction.lock;
+      } catch (e) {
+        // the recorded commitment hashes are kept: a failed lock loses this
+        // round, and a new round starts from scratch in a later turn
+        this.logger.warn(
+          `Failed to lock the signer set for tx [${payload.txId}] after the commitment hash from [${sender}]: ${e}`,
+        );
+        if (e instanceof Error && e.stack) this.logger.warn(e.stack);
+        return;
+      }
+    } finally {
+      this.logger.debug(
+        `Releasing semaphore after handling commitment hash for tx [${payload.txId}]`,
+      );
+      release();
+    }
+
+    if (!lockPayload) return;
+    // the turn may have changed while locking
+    if ((await this.getIndex()) !== this.getCurrentTurnInd()) {
+      this.logger.debug(
+        `Tx [${payload.txId}] is locked but it's not this guard's turn anymore. Skipped sending lock.`,
+      );
+      return;
+    }
+    this.logger.info(
+      `All commitment hashes received for tx [${payload.txId}]. Locking the signer set...`,
+    );
+    await this.sendMessage(
+      MessageType.Lock,
+      lockPayload,
+      toSendPeers,
+      this.getDate(),
+    );
+  };
+
+  /**
+   * a committed peer accepts the coordinator's lock of the signer set and
+   * simulated proofs, then reveals its commitment to the coordinator
+   * @param sender the peer who sent the lock
+   * @param payload lock payload
+   * @param index index of the guard that sent the lock
+   */
+  handleLock = async (
+    sender: string,
+    payload: LockPayload,
+    index: number,
+  ): Promise<void> => {
+    const currentTurn = this.getCurrentTurnInd();
+    if (currentTurn !== index) {
+      this.logger.debug(
+        `Received lock from [${sender}] but it's not that guard's turn. The correct turn is [${currentTurn}].`,
+      );
+      return;
+    }
+    try {
+      const { transaction, release } = await this.getQueuedTransaction(
+        payload.txId,
+      );
+      let revealPayload: RevealPayload | undefined;
+      try {
+        if (transaction.tx === undefined) {
+          this.logger.warn(
+            `Received lock for tx [${payload.txId}] but the transaction is not properly in the queue yet.`,
+          );
+          return;
+        }
+        const myPub = this.getPk();
+        const myCommitment = transaction.commitments[myPub];
+        if (
+          transaction.secret === undefined ||
+          transaction.ownCommitmentHash === undefined ||
+          myCommitment === undefined
+        ) {
+          this.logger.warn(
+            `Received lock for tx [${payload.txId}] but this guard has no unused commitment for it (already signed or not committed).`,
+          );
+          return;
+        }
+        if (transaction.coordinator !== index) {
+          this.logger.warn(
+            `Received lock from [${sender}] for tx [${payload.txId}] but that guard is not the coordinator of this tx. Coordinator index: ${transaction.coordinator}, sender index: ${index}.`,
+          );
+          return;
+        }
+        // one lock per commitment generation
+        if (transaction.lock !== undefined) {
+          this.logger.warn(
+            `Received lock from [${sender}] for tx [${payload.txId}] but this guard has already accepted a lock for its commitment.`,
+          );
+          return;
+        }
+        const peerPubs = this.peers().map((peer) => peer.pub);
+        if (
+          !this.isValidCommittedSet(
+            payload,
+            peerPubs.length,
+            transaction.requiredSigner,
+          )
+        ) {
+          this.logger.warn(
+            `Received lock from [${sender}] for tx [${payload.txId}] with an invalid committed set.`,
+          );
+          return;
+        }
+        const myPosition = payload.committedInds.indexOf(
+          peerPubs.indexOf(myPub),
+        );
+        if (
+          myPosition === -1 ||
+          payload.commitmentHashes[myPosition] !== transaction.ownCommitmentHash
+        ) {
+          this.logger.warn(
+            `Received lock from [${sender}] for tx [${payload.txId}] that does not contain this guard's commitment hash.`,
+          );
+          return;
+        }
+        transaction.lock = {
+          txId: payload.txId,
+          committedInds: payload.committedInds,
+          commitmentHashes: payload.commitmentHashes,
+          simulated: payload.simulated,
+          simulatedProofs: payload.simulatedProofs,
+        };
+        revealPayload = { txId: payload.txId, commitment: myCommitment };
+      } finally {
+        this.logger.debug(
+          `Releasing semaphore after handling lock for tx [${payload.txId}]`,
+        );
+        release();
+      }
+
+      if (!revealPayload) return;
+
+      this.logger.info(
+        `Revealing commitment to [${sender}] for tx [${payload.txId}]...`,
+      );
+      await this.sendMessage(
+        MessageType.Reveal,
+        revealPayload,
+        [sender],
+        this.getDate(),
+      );
+    } catch (e) {
+      this.logger.warn(
+        `An unknown exception occurred while handling lock from other peer: ${e}`,
+      );
+    }
+  };
+
+  /**
+   * the coordinator collects the commitments revealed by the committed peers,
+   * checks each against the locked hash and, when all are revealed, signs
+   * its own partial proof and initiates the sign
+   * @param sender the peer who revealed its commitment
+   * @param payload reveal payload
+   * @param index index of the guard that sent the reveal
+   */
+  handleReveal = async (
+    sender: string,
+    payload: RevealPayload,
+    index: number,
+  ): Promise<void> => {
+    let initiateSignPayload: InitiateSignPayload | undefined;
+    let toSendPeers: string[] = [];
+    try {
       const { transaction, release } = await this.getQueuedTransaction(
         payload.txId,
       );
       try {
         if (transaction.tx === undefined) {
           this.logger.debug(
-            `Received commitment for tx [${payload.txId}] but the transaction is not properly in the queue yet.`,
+            `Received reveal for tx [${payload.txId}] but the transaction is not properly in the queue yet.`,
           );
           return;
         }
-
-        // Check if I'm the coordinator for this transaction
         const myIndex = await this.getIndex();
         if (transaction.coordinator !== myIndex) {
           this.logger.debug(
-            `Received commitment from [${sender}] for tx [${payload.txId}] but this guard is not the coordinator. Coordinator index: ${transaction.coordinator}, my index: ${myIndex}.`,
+            `Received reveal from [${sender}] for tx [${payload.txId}] but this guard is not the coordinator. Coordinator index: ${transaction.coordinator}, my index: ${myIndex}.`,
           );
           return;
         }
-
-        // if enough commitments, we do not need to process new commitments
-        const commits = Object.values(transaction.commitments);
-        if (commits.length < transaction.requiredSigner) {
-          if (transaction.secret === undefined) {
-            this.logger.warn(
-              `Received commitment for tx [${payload.txId}] but this guard has no commitment for its round.`,
-            );
-            return;
-          }
-          try {
-            transaction.commitments[pub] = payload.commitment;
-            transaction.commitmentSigns[pub] = signature;
-            this.logger.info(
-              `Received commitment from [${index}] for tx [${
-                payload.txId
-              }]. (${Object.keys(transaction.commitments).length}/${
-                transaction.requiredSigner
-              })`,
-            );
-
-            const myPub = this.getPk();
-
-            if (
-              Object.keys(transaction.commitments).length >=
-              transaction.requiredSigner
-            ) {
-              // peers only accept initiate sign in this guard's turn
-              if (myIndex !== this.getCurrentTurnInd()) {
-                this.logger.debug(
-                  `Tx [${payload.txId}] has enough commitments but it's not this guard's turn anymore. Skipped initiating sign.`,
-                );
-                return;
-              }
-              const willSignPubs = Object.keys(transaction.commitments);
-              const willSignInds = willSignPubs.map((pub) =>
-                this.peers()
-                  .map((peer) => peer.pub)
-                  .indexOf(pub),
-              );
-              this.logger.info(
-                `Tx [${payload.txId}] has enough commitments. Indexes: [${willSignInds}]`,
-              );
-              const simulated = this.peers()
-                .filter((peer) => !willSignPubs.includes(peer.pub))
-                .map((peer) => peer.pub);
-
-              const inputLen = transaction.tx.unsigned_tx().inputs().len();
-              const hints = MultiSigUtils.publishedCommitmentsToHintBag(
-                Object.values(transaction.commitments),
-                willSignPubs,
-                inputLen,
-              );
-              const hintsCopy = wasm.TransactionHintsBag.from_json(
-                JSON.stringify(hints.to_json()),
-              );
-              const signedTxSim =
-                MultiSigUtils.getEmptyProver().sign_reduced_transaction_multi(
-                  transaction.tx,
-                  hintsCopy,
-                );
-
-              const simHints = await this.multiSigUtilsInstance.extract_hints(
-                signedTxSim,
-                transaction.boxes,
-                transaction.dataBoxes,
-                [],
-                simulated,
-              );
-              MultiSigUtils.add_hints(hints, simHints, inputLen);
-
-              transaction.simulatedBag = simHints;
-              const simHintsPublish =
-                MultiSigUtils.toReducedPublishedCommitmentsArray(
-                  simHints,
-                  simulated,
-                );
-              const simPublishedProofs =
-                MultiSigUtils.toReducedPublishedProofsArray(
-                  simHints,
-                  simulated,
-                );
-
-              // a commitment secret must sign only once; consume it before signing
-              const secret = transaction.secret;
-              transaction.secret = undefined;
-              MultiSigUtils.add_hints(hints, secret, inputLen);
-              const signedTx = this.getProver().sign_reduced_transaction_multi(
-                transaction.tx,
-                hints,
-              );
-
-              const myHint = await this.multiSigUtilsInstance.extract_hints(
-                signedTx,
-                transaction.boxes,
-                transaction.dataBoxes,
-                [myPub],
-                [],
-              );
-              transaction.signs[myPub] = MultiSigUtils.hintBagToPublishedProof(
-                myHint,
-                myPub,
-              );
-
-              const signPayload = {
-                txId: payload.txId,
-                committedInds: willSignInds,
-                cmts: Object.values(transaction.commitments),
-                simulated: simHintsPublish,
-                simulatedProofs: simPublishedProofs,
-              };
-
-              const toSendPeers: string[] = (await this.peersWithIds())
-                .filter((peer) => {
-                  return (
-                    Object.keys(transaction.commitments).includes(peer.pub) &&
-                    peer.pub !== myPub
-                  );
-                })
-                .map((peer) => peer.id)
-                .filter((id): id is string => id !== undefined);
-
-              this.logger.info(
-                `All commitments received for tx [${payload.txId}]. Initiating sign...`,
-              );
-
-              await this.sendMessage(
-                MessageType.InitiateSign,
-                signPayload,
-                toSendPeers,
-                this.getDate(),
-              );
-            }
-          } catch (e) {
-            this.logger.warn(
-              `An unknown exception occurred while handling commitment from other peer: ${e}`,
-            );
-            if (e instanceof Error && e.stack) this.logger.warn(e.stack);
-          }
-        } else {
+        // peers only accept initiate sign in this guard's turn
+        if (myIndex !== this.getCurrentTurnInd()) {
           this.logger.debug(
-            `A new commitment has been received from [${sender}] for transaction [${payload.txId}] that has sufficient commitment.`,
+            `Received reveal for tx [${payload.txId}] but it's not this guard's turn anymore.`,
           );
+          return;
         }
+        const lock = transaction.lock;
+        const pub = this.ergoGuardPks[index];
+        const myPub = this.getPk();
+        const lockPosition = lock ? lock.committedInds.indexOf(index) : -1;
+        if (
+          !lock ||
+          transaction.secret === undefined ||
+          lockPosition === -1 ||
+          !pub ||
+          pub === myPub ||
+          transaction.commitments[pub] !== undefined
+        ) {
+          this.logger.warn(
+            `Ignored reveal from [${sender}] for tx [${payload.txId}]: not locked, not a committed guard or already revealed.`,
+          );
+          return;
+        }
+        // stored together with the lock; missing means a local bug, not a bad reveal
+        const simulatedBag = transaction.simulatedBag;
+        if (!simulatedBag) {
+          this.logger.warn(
+            `Ignored reveal from [${sender}] for tx [${payload.txId}]: the locked simulated hints are missing.`,
+          );
+          return;
+        }
+        if (
+          MultiSigUtils.commitmentHash(payload.commitment) !==
+            lock.commitmentHashes[lockPosition] ||
+          // the simulation used the positions sent with the hash
+          JSON.stringify(
+            MultiSigUtils.commitmentPositions(payload.commitment),
+          ) !== JSON.stringify(transaction.commitmentHashes[pub]?.positions)
+        ) {
+          this.logger.warn(
+            `Ignored reveal from [${sender}] for tx [${payload.txId}]: the commitment does not match its locked hash or reported positions.`,
+          );
+          return;
+        }
+        transaction.commitments[pub] = payload.commitment;
+        this.logger.info(
+          `Received revealed commitment from [${index}] for tx [${payload.txId}]. (${
+            Object.keys(transaction.commitments).length
+          }/${lock.committedInds.length})`,
+        );
+        if (
+          Object.keys(transaction.commitments).length <
+          lock.committedInds.length
+        )
+          return;
+
+        const willSignPubs = lock.committedInds.map(
+          (ind) => this.ergoGuardPks[ind],
+        );
+        const cmts = willSignPubs.map((pub) => transaction.commitments[pub]);
+        const inputLen = transaction.tx.unsigned_tx().inputs().len();
+        const hints = MultiSigUtils.publishedCommitmentsToHintBag(
+          cmts,
+          willSignPubs,
+          inputLen,
+        );
+        MultiSigUtils.add_hints(hints, simulatedBag, inputLen);
+
+        // a commitment secret must sign only once; consume it before signing
+        const secret = transaction.secret;
+        transaction.secret = undefined;
+        MultiSigUtils.add_hints(hints, secret, inputLen);
+        const signedTx = this.getProver().sign_reduced_transaction_multi(
+          transaction.tx,
+          hints,
+        );
+        const myHint = await this.multiSigUtilsInstance.extract_hints(
+          signedTx,
+          transaction.boxes,
+          transaction.dataBoxes,
+          [myPub],
+          [],
+        );
+        transaction.signs[myPub] = MultiSigUtils.hintBagToPublishedProof(
+          myHint,
+          myPub,
+        );
+
+        initiateSignPayload = { txId: payload.txId, cmts };
+        toSendPeers = (await this.peersWithIds())
+          .filter(
+            (peer) => willSignPubs.includes(peer.pub) && peer.pub !== myPub,
+          )
+          .map((peer) => peer.id)
+          .filter((id): id is string => id !== undefined);
       } finally {
         this.logger.debug(
-          `Releasing semaphore after handling commitment for tx [${payload.txId}]`,
+          `Releasing semaphore after handling reveal for tx [${payload.txId}]`,
         );
         release();
       }
+
+      if (!initiateSignPayload) return;
+      // the turn may have changed while signing
+      if ((await this.getIndex()) !== this.getCurrentTurnInd()) {
+        this.logger.debug(
+          `Tx [${payload.txId}] is ready to sign but it's not this guard's turn anymore. Skipped initiating sign.`,
+        );
+        return;
+      }
+      this.logger.info(
+        `All commitments revealed for tx [${payload.txId}]. Initiating sign...`,
+      );
+      await this.sendMessage(
+        MessageType.InitiateSign,
+        initiateSignPayload,
+        toSendPeers,
+        this.getDate(),
+      );
+    } catch (e) {
+      this.logger.warn(
+        `Failed to handle the reveal from [${sender}] for tx [${payload.txId}]: ${e}`,
+      );
+      if (e instanceof Error && e.stack) this.logger.warn(e.stack);
     }
   };
 
   /**
-   * all peers partially sign the transaction and send the proof to the peer with the correct turn
+   * all committed peers partially sign the transaction and send the proof to the peer with the correct turn.
+   * The commitments are checked against the locked hashes;
+   * the signer set and simulated proofs are taken from the lock stored earlier
    * @param sender the peer who initiated the sign
    * @param payload initiate sign payload
    * @param index index of the guard that sent the initiate sign
@@ -639,46 +932,53 @@ export class MultiSigHandler extends Communicator {
           );
           return;
         }
-        const myPub = this.getPk();
-        const peerPubs = this.peers().map((peer) => peer.pub);
-        if (!this.isValidCommittedSet(payload, peerPubs.length)) {
+        const lock = transaction.lock;
+        if (lock === undefined) {
           this.logger.warn(
-            `Received initiate sign from [${sender}] for tx [${payload.txId}] with an invalid committed set.`,
+            `Received initiate sign from [${sender}] for tx [${payload.txId}] but this guard has not accepted a lock for its commitment.`,
           );
           return;
         }
-        const myPosition = payload.committedInds.indexOf(
-          peerPubs.indexOf(myPub),
-        );
+        const myPub = this.getPk();
+        const peerPubs = this.peers().map((peer) => peer.pub);
         if (
-          myPosition === -1 ||
-          !MultiSigUtils.isSamePublishedCommitment(
-            payload.cmts[myPosition],
-            transaction.commitments[myPub],
+          !Array.isArray(payload.cmts) ||
+          payload.cmts.length !== lock.committedInds.length
+        ) {
+          this.logger.warn(
+            `Received initiate sign from [${sender}] for tx [${payload.txId}] with commitments that do not match the lock.`,
+          );
+          return;
+        }
+        // every commitment must be the one locked for its guard
+        if (
+          !payload.cmts.every(
+            (cmt, k) =>
+              MultiSigUtils.commitmentHash(cmt) === lock.commitmentHashes[k],
           )
         ) {
           this.logger.warn(
-            `Received initiate sign from [${sender}] for tx [${payload.txId}] that does not contain this guard's current commitment.`,
+            `Received initiate sign from [${sender}] for tx [${payload.txId}] with commitments that differ from the locked ones.`,
           );
           return;
         }
         this.logger.info(`Initiating sign for tx [${payload.txId}]...`);
-        const signed = payload.committedInds.map((ind) => peerPubs[ind]);
+        const committed = lock.committedInds.map((ind) => peerPubs[ind]);
         const simulated = this.peers()
-          .filter((peer) => !signed.includes(peer.pub))
+          .filter((peer) => !committed.includes(peer.pub))
           .map((peer) => peer.pub);
 
         const inputLen = transaction.tx.unsigned_tx().inputs().len();
         const hints = wasm.TransactionHintsBag.empty();
         const cmtHints = MultiSigUtils.publishedCommitmentsToHintBag(
           payload.cmts,
-          signed,
+          committed,
           inputLen,
         );
         MultiSigUtils.add_hints(hints, cmtHints, inputLen);
 
         const simHints = MultiSigUtils.publishedCommitmentsToHintBag(
-          payload.simulated,
+          lock.simulated,
           simulated,
           inputLen,
           'cmtSimulated',
@@ -686,7 +986,7 @@ export class MultiSigHandler extends Communicator {
         MultiSigUtils.add_hints(hints, simHints, inputLen);
 
         const simProofs = MultiSigUtils.publishedProofsToHintBag(
-          payload.simulatedProofs,
+          lock.simulatedProofs,
           simulated,
           inputLen,
           'proofSimulated',
@@ -1021,13 +1321,18 @@ export class MultiSigHandler extends Communicator {
         );
         break;
       }
-      case MessageType.Commitment:
-        await this.handleCommitment(
+      case MessageType.CommitmentHash:
+        await this.handleCommitmentHash(
           peerId,
-          payload as CommitmentPayload,
-          signature,
+          payload as CommitmentHashPayload,
           index,
         );
+        break;
+      case MessageType.Lock:
+        await this.handleLock(peerId, payload as LockPayload, index);
+        break;
+      case MessageType.Reveal:
+        await this.handleReveal(peerId, payload as RevealPayload, index);
         break;
       case MessageType.InitiateSign:
         await this.initiateSign(peerId, payload as InitiateSignPayload, index);

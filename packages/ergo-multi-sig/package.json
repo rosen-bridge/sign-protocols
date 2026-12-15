@@ -1,6 +1,6 @@
 {
   "name": "@rosen-bridge/ergo-multi-sig",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "description": "multi signature protocol for ergo network",
   "repository": {
     "type": "git",
@@ -28,6 +28,7 @@
     "type-check": "tsc --noEmit"
   },
   "dependencies": {
+    "@noble/hashes": "^1.7.1",
     "@rosen-bridge/abstract-logger": "^4.0.0",
     "@rosen-bridge/communication": "^4.0.0",
     "@rosen-bridge/detection": "^4.0.0",
