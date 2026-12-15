@@ -32,6 +32,18 @@ type StructSign struct {
 	Handler
 }
 
+// ParseShareID parses a strictly positive base-10 peer share ID.
+// tss.NewPartyID retains only the unsigned magnitude (key.Bytes()), so negative
+// values would silently collide with their positive counterparts and zero is not
+// a valid Shamir evaluation point.
+func ParseShareID(shareIDStr string) (*big.Int, error) {
+	shareID, ok := new(big.Int).SetString(shareIDStr, 10)
+	if !ok || shareID.Sign() <= 0 {
+		return nil, fmt.Errorf(models.WrongShareIDError)
+	}
+	return shareID, nil
+}
+
 //	- finds the index of peer in the key list.
 //	- creates a gossip message from payload.
 //	- sends the gossip message to Publish function.
