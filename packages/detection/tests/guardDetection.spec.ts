@@ -196,6 +196,33 @@ describe('GuardDetection', () => {
       expect(mockedFn).toHaveBeenCalledTimes(1);
       expect(mockedFn).toHaveBeenCalledWith({}, 'peerId', 1);
     });
+
+    /**
+     * @target GuardDetection.processMessage should register reply nonce on
+     * guard index 0 only when handling registerMessage from guard 0
+     * @dependencies
+     * - TestGuardDetection
+     * - mockSubmit callback
+     * - guardMessageEncs signer fixture
+     * @scenario
+     * - invoke processMessage with registerMessage and senderIndex 0
+     * @expected
+     * - only guard index 0 receives the generated reply nonce; all other guards remain empty
+     */
+    it('should register reply nonce on guard index 0 only when handling registerMessage from guard 0', async () => {
+      await detection.processMessage(
+        registerMessage,
+        { nonce: 'incoming-nonce-0' },
+        '',
+        0,
+        'peerId-0',
+        0,
+      );
+      const infos = detection.getInfo();
+      infos.forEach((info, index) => {
+        expect(info.nonce.length).toEqual(index === 0 ? 1 : 0);
+      });
+    });
   });
 
   describe('activeGuards', () => {
@@ -571,6 +598,31 @@ describe('GuardDetection', () => {
       infos.forEach((info, index) => {
         expect(info.nonce.length).toEqual(index === 3 ? 2 : 0);
       });
+    });
+
+    /**
+     * @target GuardDetection.addNonce should add nonce to guard index 0 only
+     * @dependencies
+     * - TestGuardDetection
+     * - mockSubmit callback
+     * - guardMessageEncs signer fixture
+     * @scenario
+     * - call addNonce with index 0 twice
+     * @expected
+     * - only guard index 0 nonce list has length 2 and contains the returned nonces
+     * - all other guards remain with empty nonce lists
+     */
+    it('should add nonce to guard index 0 only', () => {
+      const firstNonce = detection.mockAddNonce(0);
+      const secondNonce = detection.mockAddNonce(0);
+      const infos = detection.getInfo();
+      infos.forEach((info, index) => {
+        expect(info.nonce.length).toEqual(index === 0 ? 2 : 0);
+      });
+      expect(infos[0].nonce.map((item) => item.bytes)).toEqual([
+        firstNonce,
+        secondNonce,
+      ]);
     });
 
     /**
