@@ -46,8 +46,17 @@ interface TxQueued {
   secret?: wasm.TransactionHintsBag;
   simulatedBag?: wasm.TransactionHintsBag;
   signs: Record<string, PublishedProof>;
+  // full commitments: own from generation, others once revealed
   commitments: Record<string, PublishedCommitment>;
-  commitmentSigns: Record<string, string>;
+  // coordinator only: commitment hashes and positions, before the reveal
+  commitmentHashes: Record<
+    string,
+    { hash: string; positions: PublishedPositions }
+  >;
+  ownCommitmentHash?: string;
+  // the lock fixing the signer set and simulated proofs of the current nonce
+  // generation (sent by the coordinator, stored by peers)
+  lock?: LockPayload;
   resolve?: (value: wasm.Transaction | PromiseLike<wasm.Transaction>) => void;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   reject?: (reason?: any) => void;
@@ -74,17 +83,32 @@ interface PublishedProof {
   [index: string]: Array<SingleProof>;
 }
 
-interface CommitmentPayload {
+interface PublishedPositions {
+  [index: string]: Array<string>;
+}
+
+interface CommitmentHashPayload {
+  txId: string;
+  commitmentHash: string;
+  positions: PublishedPositions;
+}
+
+interface LockPayload {
+  txId: string;
+  committedInds: Array<number>;
+  commitmentHashes: Array<string>;
+  simulated: Array<PublishedCommitment>;
+  simulatedProofs: Array<PublishedProof>;
+}
+
+interface RevealPayload {
   txId: string;
   commitment: PublishedCommitment;
 }
 
 interface InitiateSignPayload {
   txId: string;
-  committedInds: Array<number>;
   cmts: Array<PublishedCommitment>;
-  simulated: Array<PublishedCommitment>;
-  simulatedProofs: Array<PublishedProof>;
 }
 
 interface SignPayload {
@@ -102,7 +126,9 @@ interface GenerateCommitmentPayload {
 
 export enum MessageType {
   GenerateCommitment = 'generateCommitment',
-  Commitment = 'commitment',
+  CommitmentHash = 'commitmentHash',
+  Lock = 'lock',
+  Reveal = 'reveal',
   InitiateSign = 'initiateSign',
   Sign = 'sign',
   SignedTx = 'signedTx',
@@ -114,8 +140,8 @@ interface ErgoMultiSigConfig {
   messageEnc: EncryptionHandler;
   secretHex: string;
   txSignTimeout: number;
-  multiSigFirstSignDelay?: number;
   turnTime?: number;
+  turnStartDelay?: number;
   submit: (msg: string, peers: Array<string>) => unknown;
   guardDetection: GuardDetection;
   commGuardsPk: Array<string>;
@@ -124,7 +150,10 @@ interface ErgoMultiSigConfig {
 
 export {
   TxQueued,
-  CommitmentPayload,
+  CommitmentHashPayload,
+  LockPayload,
+  RevealPayload,
+  PublishedPositions,
   SignPayload,
   Signer,
   CommitmentJson,

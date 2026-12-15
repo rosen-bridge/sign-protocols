@@ -143,8 +143,17 @@ export abstract class TssSigner extends Communicator {
     const timeout = this.getDate() - this.timeout;
     const turn = this.getGuardTurn();
     const releaseSign = await this.signAccessMutex.acquire();
+    const timedOutSigns = this.signs.filter(
+      (sign) => sign.addedTime <= timeout,
+    );
     this.signs = this.signs.filter((sign) => sign.addedTime > timeout);
     releaseSign();
+    for (const sign of timedOutSigns) {
+      this.logger.debug(
+        `sign [${sign.msg}] timed out (posted: ${sign.posted}). notifying caller`,
+      );
+      sign.callback(false, 'Timed out');
+    }
     const releasePending = await this.pendingAccessMutex.acquire();
     this.pendingSigns = this.pendingSigns.filter(
       (pending) => pending.index === turn,
@@ -270,8 +279,20 @@ export abstract class TssSigner extends Communicator {
     chainCode: string,
     derivationPath?: number[],
   ) => {
-    if (this.getSign(msg, true)) {
-      throw Error('already signing this message');
+    const signObject = this.getSign(msg, true);
+    if (signObject) {
+      this.logger.info(`Already signing message [${msg}]`);
+      const oldCallback = signObject.callback;
+      signObject.callback = (
+        status: boolean,
+        message?: string,
+        signature?: string,
+        signatureRecovery?: string,
+      ) => {
+        callback(status, message, signature, signatureRecovery);
+        oldCallback(status, message, signature, signatureRecovery);
+      };
+      return;
     }
 
     if (Object.hasOwn(this.signCache, msg)) {
@@ -773,15 +794,11 @@ export abstract class TssSigner extends Communicator {
           if (index === -1) return undefined;
           const sign = signs[index];
           if (sign === '') return undefined;
-          const verifiedSign = await this.messageEnc.verify(
-            TssSigner.generatePayloadToSign(
-              payload,
-              timestamp,
-              guard.publicKey,
-              this.protocolVersion,
-            ),
-            sign,
+          const verifiedSign = await this.verifyPayloadSignatureAndVersion(
+            payload,
+            timestamp,
             guard.publicKey,
+            sign,
           );
           return verifiedSign ? guard : undefined;
         }),

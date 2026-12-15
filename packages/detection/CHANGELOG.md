@@ -1,5 +1,23 @@
 # @rosen-bridge/detection
 
+## 4.0.0
+
+### Major Changes
+
+- Message signatures now carry the signer's protocol version
+
+### Patch Changes
+
+- Update dependencies
+  - @rosen-bridge/communication@4.0.0
+
+## 3.0.1
+
+### Patch Changes
+
+- Update dependencies
+  - @rosen-bridge/communication@3.0.1
+
 ## 3.0.0
 
 ### Major Changes

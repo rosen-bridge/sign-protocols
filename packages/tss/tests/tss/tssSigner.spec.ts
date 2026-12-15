@@ -20,6 +20,11 @@ describe('TssSigner', () => {
   let detection: GuardDetection;
   const currentTime = 1686286005068;
   const timestamp = Math.floor(currentTime / 1000);
+  // must match TestTssSigner's protocolVersion
+  const protocolVersion = '1.0.0';
+  const majorProtocolVersionChange = '2.0.0';
+  const minorProtocolVersionChange = '1.1.0';
+  const patchProtocolVersionChange = '1.0.1';
 
   beforeEach(async () => {
     const signers = await generateSigners();
@@ -49,7 +54,7 @@ describe('TssSigner', () => {
 
   describe('cleanup', () => {
     /**
-     * @target TssSigner.cleanup should remove timed out signs
+     * @target TssSigner.cleanup should remove timed out signs and call their callback
      * @dependencies
      * @scenario
      * - mock `Date.now` to return 1686286005068 ( a random timestamp )
@@ -57,20 +62,24 @@ describe('TssSigner', () => {
      * - call cleanup
      * @expected
      * - signs must be empty array
+     * - removed sign's callback must be called with falsy status and a timeout reason
      */
-    it('should remove timed out signs', async () => {
+    it('should remove timed out signs and call their callback', async () => {
       const signs = signer.getSigns();
+      const callback = vi.fn();
       signs.push({
         msg: 'random msg',
         signs: [],
         addedTime: Math.floor(currentTime / 1000) - 5 * 60 - 1,
-        callback: () => null,
+        callback,
         posted: false,
         chainCode: 'chainCode',
       });
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       await (signer as any).cleanup();
       expect(signer.getSigns().length).toEqual(0);
+      expect(callback).toHaveBeenCalledTimes(1);
+      expect(callback).toHaveBeenCalledWith(false, 'Timed out');
     });
 
     /**
@@ -506,6 +515,99 @@ describe('TssSigner', () => {
         'sender',
         6,
         currentTime,
+      );
+    });
+
+    /**
+     * @target TssSigner.sign should not throw and should not add a new
+     * entry to signs when message is already being signed
+     * @dependencies
+     * @scenario
+     * - call sign for a message
+     * - call sign again for the same message
+     * @expected
+     * - second call should resolve without throwing/rejecting
+     * - signs array should still contain only one entry for the message
+     */
+    it('should not throw and should not add a new entry to signs when message is already being signed', async () => {
+      await signer.callSign('msg', vi.fn(), 'chainCode');
+      await expect(
+        signer.callSign('msg', vi.fn(), 'chainCode'),
+      ).resolves.toBeUndefined();
+      expect(
+        signer.getSigns().filter((item) => item.msg === 'msg'),
+      ).toHaveLength(1);
+    });
+
+    /**
+     * @target TssSigner.sign should call both callbacks with the successful
+     * sign result when message is already being signed
+     * @dependencies
+     * @scenario
+     * - call sign for a message with a first callback
+     * - call sign again for the same message with a second callback
+     * - invoke the queued sign's callback with a successful result
+     * @expected
+     * - both callbacks should have been called with the successful result
+     */
+    it('should call both callbacks with the successful sign result when message is already being signed', async () => {
+      const cb1 = vi.fn();
+      const cb2 = vi.fn();
+      await signer.callSign('msg', cb1, 'chainCode');
+      await signer.callSign('msg', cb2, 'chainCode');
+
+      const sign = signer.mockedGetSign('msg')!;
+      sign.callback(true, undefined, 'signature', 'signatureRecovery');
+
+      expect(cb1).toHaveBeenCalledTimes(1);
+      expect(cb1).toHaveBeenCalledWith(
+        true,
+        undefined,
+        'signature',
+        'signatureRecovery',
+      );
+      expect(cb2).toHaveBeenCalledTimes(1);
+      expect(cb2).toHaveBeenCalledWith(
+        true,
+        undefined,
+        'signature',
+        'signatureRecovery',
+      );
+    });
+
+    /**
+     * @target TssSigner.sign should call both callbacks with the failed
+     * sign result when message is already being signed
+     * @dependencies
+     * @scenario
+     * - call sign for a message with a first callback
+     * - call sign again for the same message with a second callback
+     * - invoke the queued sign's callback with a failure result
+     * @expected
+     * - both callbacks should have been called with the failure result
+     */
+    it('should call both callbacks with the failed sign result when message is already being signed', async () => {
+      const cb1 = vi.fn();
+      const cb2 = vi.fn();
+      await signer.callSign('msg', cb1, 'chainCode');
+      await signer.callSign('msg', cb2, 'chainCode');
+
+      const sign = signer.mockedGetSign('msg')!;
+      sign.callback(false, 'sign failed');
+
+      expect(cb1).toHaveBeenCalledTimes(1);
+      expect(cb1).toHaveBeenCalledWith(
+        false,
+        'sign failed',
+        undefined,
+        undefined,
+      );
+      expect(cb2).toHaveBeenCalledTimes(1);
+      expect(cb2).toHaveBeenCalledWith(
+        false,
+        'sign failed',
+        undefined,
+        undefined,
       );
     });
   });
@@ -2204,10 +2306,62 @@ describe('TssSigner', () => {
           msg: 'testing message',
           initGuardIndex: 1,
         },
-        Array(10).fill('random-signature'),
+        Array(10).fill(`${protocolVersion}:random-signature`),
       );
       expect(res.length).toEqual(1);
       expect(res).toEqual(guards);
+    });
+
+    /**
+     * @target TssSigner.getApprovedGuards should return only guards whose
+     * signature version has the same major
+     * @dependencies
+     * @scenario
+     * - sign approve payload by four guards with: a patch change, a minor change,
+     *   the same version and a major change
+     * - call function with the four guards and their signatures
+     * @expected
+     * - returned list must contain the first three guards only
+     */
+    it('should return only guards whose signature version has the same major', async () => {
+      const versions = [
+        patchProtocolVersionChange,
+        minorProtocolVersionChange,
+        protocolVersion,
+        majorProtocolVersionChange,
+      ];
+      const guards = await Promise.all(
+        versions.map(async (_, i) => ({
+          publicKey: await guardMessageEncs[i + 1].getPk(),
+          peerId: `peer-Id${i + 1}`,
+          index: i + 1,
+        })),
+      );
+      const payload = {
+        guards,
+        msg: 'testing message',
+        initGuardIndex: 1,
+      };
+      const signatures: Array<string> = Array(10).fill('');
+      await Promise.all(
+        versions.map(async (version, i) => {
+          const rawSignature = await guardMessageEncs[i + 1].sign(
+            TestTssSigner.generatePayloadToSign(
+              payload,
+              timestamp,
+              guards[i].publicKey,
+              version,
+            ),
+          );
+          signatures[i + 1] = `${version}:${rawSignature}`;
+        }),
+      );
+      const res = await signer.mockedGetApprovedGuards(
+        timestamp,
+        payload,
+        signatures,
+      );
+      expect(res).toEqual(guards.slice(0, 3));
     });
   });
 

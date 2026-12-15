@@ -4,6 +4,8 @@ import {
   PreHeader,
 } from 'ergo-lib-wasm-nodejs';
 
+import { PublishedCommitment } from '../lib';
+
 const mockedBlockHeaderJson = Array(10).fill({
   extensionId:
     '0000000000000000000000000000000000000000000000000000000000000000',
@@ -421,4 +423,12 @@ export const testCmt = {
     id: '0',
   },
   sign: 'QS+NNRkqpWlAaQXuOIJC8BLT6af+uv8+rngX9cJiltgJcBXgPn+kvunl/61GeD8XG3sT9a7Ltrixr1169CA2DA==',
+};
+
+export const publishedCommitment: PublishedCommitment = {
+  '0': [
+    { a: '1', position: '0-1' },
+    { a: '2', position: '0-2' },
+  ],
+  '1': [{ a: '3', position: '0-1' }],
 };
