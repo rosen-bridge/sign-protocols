@@ -1,5 +1,11 @@
 # @rosen-bridge/ergo-multi-sig
 
+## 5.0.0
+
+### Major Changes
+
+- Add commit-reveal of signer commitments and simulated proofs to prevent ROS/Wagner forgery (breaking wire protocol change)
+
 ## 4.0.0
 
 ### Major Changes

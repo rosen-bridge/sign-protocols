@@ -1,6 +1,6 @@
 {
   "name": "@rosen-bridge/ergo-multi-sig",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "description": "multi signature protocol for ergo network",
   "repository": {
     "type": "git",
